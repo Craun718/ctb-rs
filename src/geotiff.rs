@@ -328,6 +328,41 @@ impl RasterSource for GeoTiffRasterSource {
         let samples = self.read_sampling_samples(level.level, request)?;
         Ok(RasterWindow { request, samples })
     }
+
+    fn preferred_block_size(&self, level: &SamplingLevel) -> Option<(u32, u32)> {
+        let RasterData::GeoTiff(file) = &self.data else {
+            return None;
+        };
+        let ifd = match level_to_overview(level.level) {
+            Some(overview) => file.overview_ifd(overview).ok()?,
+            None => file.tiff().ifd(file.base_ifd_index()).ok()?,
+        };
+        if ifd.is_tiled() {
+            let width = ifd.tile_width()?;
+            let height = ifd.tile_height()?;
+            if width > 0 && height > 0 {
+                return Some((width, height));
+            }
+            return None;
+        }
+        let rows = ifd.rows_per_strip().min(ifd.height());
+        if rows > 0 && ifd.width() > 0 {
+            Some((ifd.width(), rows))
+        } else {
+            None
+        }
+    }
+
+    fn sampling_sample_bytes(&self, _level: &SamplingLevel) -> usize {
+        match &self.data {
+            RasterData::GeoTiff(file) => match geotiff_sample_type(file) {
+                Ok(RasterSampleType::Signed16) => std::mem::size_of::<i16>(),
+                Ok(RasterSampleType::Float32) => std::mem::size_of::<f32>(),
+                _ => std::mem::size_of::<f64>(),
+            },
+            RasterData::Vrt(_) => std::mem::size_of::<f64>(),
+        }
+    }
 }
 
 pub(crate) fn open_geotiff(path: &Path) -> Result<GeoTiffFile, CtbError> {

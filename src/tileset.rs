@@ -14,7 +14,10 @@ use crate::{
     raster::{Crs, RasterMetadata, RasterSource, transform_bounds},
     sampling::ResamplingMethod,
     terrain::{ChildMask, HeightmapTerrain},
-    terrain_sampling::TerrainSamplePlan,
+    terrain_sampling::{
+        PlannedAverageTile, SharedScanOptions, TerrainSamplePlan, execute_shared_average_scan,
+        may_exceed_average_budget, plan_average_tile,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,14 +378,128 @@ pub fn write_heightmap_tileset_with_progress(
         .flat_map(|level| level.tiles.iter().copied())
         .collect::<Vec<_>>();
     prepare_terrain_directories(output_directory, &tiles)?;
-    let next_index = AtomicUsize::new(0);
-    let completed = AtomicUsize::new(0);
-    let first_error = Mutex::new(None::<CtbError>);
     let total = tiles.len();
     let worker_count = options.worker_count.max(1).min(total.max(1));
+    let completed = AtomicUsize::new(0);
+
+    if !may_exceed_average_budget(metadata.width, metadata.height) {
+        return run_pooled_tiles_with_source(
+            source,
+            &grid,
+            source_bounds,
+            max_zoom,
+            output_directory,
+            &tiles,
+            options.resume,
+            worker_count,
+            &completed,
+            total,
+            progress,
+            plan,
+        );
+    }
+
+    let mut pooled_tiles = Vec::new();
+    let mut shared_tiles = Vec::new();
+    let mut empty_tiles = Vec::new();
+    for (key, &tile) in tiles.iter().enumerate() {
+        let path = terrain_path(output_directory, tile);
+        if options.resume && path.exists() {
+            let finished = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(progress) = progress {
+                progress(TileWriteProgress {
+                    tile,
+                    completed: finished,
+                    total,
+                });
+            }
+            continue;
+        }
+        let sample_plan = TerrainSamplePlan::new(grid, tile)?;
+        match plan_average_tile(sample_plan, source, key)? {
+            PlannedAverageTile::Empty => empty_tiles.push(tile),
+            PlannedAverageTile::Pooled => pooled_tiles.push(tile),
+            PlannedAverageTile::Shared(shared) => shared_tiles.push(shared),
+        }
+    }
+
+    for tile in empty_tiles {
+        let heights = vec![0.0; crate::terrain::HEIGHTMAP_SAMPLE_COUNT];
+        let path = terrain_path(output_directory, tile);
+        write_sampled_tile(source_bounds, &grid, tile, max_zoom, &heights, &path)?;
+        let finished = completed.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(progress) = progress {
+            progress(TileWriteProgress {
+                tile,
+                completed: finished,
+                total,
+            });
+        }
+    }
+
+    if !pooled_tiles.is_empty() {
+        run_pooled_tiles_with_source(
+            source,
+            &grid,
+            source_bounds,
+            max_zoom,
+            output_directory,
+            &pooled_tiles,
+            options.resume,
+            worker_count.min(pooled_tiles.len()),
+            &completed,
+            total,
+            progress,
+            plan.clone(),
+        )?;
+    }
+
+    if !shared_tiles.is_empty() {
+        shared_tiles.sort_by_key(|shared| (tiles[shared.key].zoom, shared.y_min(), shared.x_min()));
+        execute_shared_average_scan(
+            source,
+            shared_tiles,
+            SharedScanOptions::with_workers(worker_count),
+            |key, heights| {
+                let tile = tiles[key];
+                let path = terrain_path(output_directory, tile);
+                write_sampled_tile(source_bounds, &grid, tile, max_zoom, &heights, &path)?;
+                let finished = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(progress) = progress {
+                    progress(TileWriteProgress {
+                        tile,
+                        completed: finished,
+                        total,
+                    });
+                }
+                Ok(())
+            },
+        )?;
+    }
+
+    Ok(plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pooled_tiles_with_source(
+    source: &dyn RasterSource,
+    grid: &dyn TileGrid,
+    source_bounds: Bounds,
+    max_zoom: u8,
+    output_directory: &Path,
+    tiles: &[TileCoord],
+    resume: bool,
+    worker_count: usize,
+    completed: &AtomicUsize,
+    total: usize,
+    progress: Option<&(dyn Fn(TileWriteProgress) + Sync)>,
+    plan: TilesetPlan,
+) -> Result<TilesetPlan, CtbError> {
+    let next_index = AtomicUsize::new(0);
+    let first_error = Mutex::new(None::<CtbError>);
 
     std::thread::scope(|scope| {
-        for _ in 0..worker_count {
+        for _ in 0..worker_count.max(1).min(tiles.len().max(1)) {
             scope.spawn(|| {
                 loop {
                     if first_error.lock().is_ok_and(|error| error.is_some()) {
@@ -393,19 +510,23 @@ pub fn write_heightmap_tileset_with_progress(
                         return;
                     };
                     let path = terrain_path(output_directory, tile);
-                    let outcome = if options.resume && path.exists() {
+                    let outcome = if resume && path.exists() {
                         Ok(())
                     } else {
-                        let heights = TerrainSamplePlan::new(grid, tile).and_then(|sample_plan| {
-                            sample_plan.sample_heights(source, ResamplingMethod::Average)
-                        });
-                        heights
-                            .and_then(|heights| {
-                                let child_mask =
-                                    terrain_child_mask(source_bounds, &grid, tile, max_zoom)?;
-                                HeightmapTerrain::from_sampled_meters(&heights, child_mask)
+                        TerrainSamplePlan::from_grid(grid, tile)
+                            .and_then(|sample_plan| {
+                                sample_plan.sample_heights(source, ResamplingMethod::Average)
                             })
-                            .and_then(|terrain| write_terrain_atomically(&terrain, &path))
+                            .and_then(|heights| {
+                                write_sampled_tile(
+                                    source_bounds,
+                                    grid,
+                                    tile,
+                                    max_zoom,
+                                    &heights,
+                                    &path,
+                                )
+                            })
                     };
                     if let Err(error) = outcome {
                         if let Ok(mut slot) = first_error.lock()
@@ -433,6 +554,19 @@ pub fn write_heightmap_tileset_with_progress(
         return Err(error);
     }
     Ok(plan)
+}
+
+fn write_sampled_tile(
+    source_bounds: Bounds,
+    grid: &dyn TileGrid,
+    tile: TileCoord,
+    max_zoom: u8,
+    heights: &[f64],
+    path: &Path,
+) -> Result<(), CtbError> {
+    let child_mask = terrain_child_mask(source_bounds, grid, tile, max_zoom)?;
+    let terrain = HeightmapTerrain::from_sampled_meters(heights, child_mask)?;
+    write_terrain_atomically(&terrain, path)
 }
 
 /// Write tiles through a factory that opens an independent source per worker.
@@ -469,8 +603,7 @@ pub fn write_heightmap_tileset_with_factory(
             grid.zoom_for_resolution(source_bounds.width() / f64::from(source_metadata.width))?
         }
     };
-    drop(metadata_source);
-
+    let large_raster = may_exceed_average_budget(source_metadata.width, source_metadata.height);
     let output_directory = output_directory.as_ref();
     let tiles = plan
         .levels
@@ -479,76 +612,156 @@ pub fn write_heightmap_tileset_with_factory(
         .flat_map(|level| level.tiles.iter().copied())
         .collect::<Vec<_>>();
     prepare_terrain_directories(output_directory, &tiles)?;
-    let next_index = AtomicUsize::new(0);
     let completed = AtomicUsize::new(0);
-    let first_error = Mutex::new(None::<CtbError>);
     let total = tiles.len();
     let worker_count = options.worker_count.max(1).min(total.max(1));
 
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
-                let source = match source_factory() {
-                    Ok(source) => source,
-                    Err(error) => {
-                        if let Ok(mut slot) = first_error.lock()
-                            && slot.is_none()
-                        {
-                            *slot = Some(error);
-                        }
-                        return;
-                    }
-                };
-                loop {
-                    if first_error.lock().is_ok_and(|error| error.is_some()) {
-                        return;
-                    }
-                    let index = next_index.fetch_add(1, Ordering::Relaxed);
-                    let Some(tile) = tiles.get(index).copied() else {
-                        return;
-                    };
-                    let path = terrain_path(output_directory, tile);
-                    let outcome = if options.resume && path.exists() {
-                        Ok(())
-                    } else {
-                        let heights =
-                            TerrainSamplePlan::from_grid(grid, tile).and_then(|sample_plan| {
-                                sample_plan
-                                    .sample_heights(source.as_ref(), ResamplingMethod::Average)
-                            });
-                        heights
-                            .and_then(|heights| {
-                                let child_mask =
-                                    terrain_child_mask(source_bounds, grid, tile, max_zoom)?;
-                                HeightmapTerrain::from_sampled_meters(&heights, child_mask)
-                            })
-                            .and_then(|terrain| write_terrain_atomically(&terrain, &path))
-                    };
-                    if let Err(error) = outcome {
-                        if let Ok(mut slot) = first_error.lock()
-                            && slot.is_none()
-                        {
-                            *slot = Some(error);
-                        }
-                        return;
-                    }
-                    let finished = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                    if let Some(progress) = progress {
-                        progress(TileWriteProgress {
-                            tile,
-                            completed: finished,
-                            total,
-                        });
-                    }
+    let (pooled_tiles, shared_tiles, kept_source) = if large_raster {
+        let mut pooled_tiles = Vec::new();
+        let mut shared_tiles = Vec::new();
+        let mut empty_tiles = Vec::new();
+        for (key, &tile) in tiles.iter().enumerate() {
+            let path = terrain_path(output_directory, tile);
+            if options.resume && path.exists() {
+                let finished = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(progress) = progress {
+                    progress(TileWriteProgress {
+                        tile,
+                        completed: finished,
+                        total,
+                    });
                 }
-            });
+                continue;
+            }
+            let sample_plan = TerrainSamplePlan::from_grid(grid, tile)?;
+            match plan_average_tile(sample_plan, metadata_source.as_ref(), key)? {
+                PlannedAverageTile::Empty => empty_tiles.push(tile),
+                PlannedAverageTile::Pooled => pooled_tiles.push(tile),
+                PlannedAverageTile::Shared(shared) => shared_tiles.push(shared),
+            }
         }
-    });
-    if let Ok(mut slot) = first_error.lock()
-        && let Some(error) = slot.take()
-    {
-        return Err(error);
+        for tile in empty_tiles {
+            let heights = vec![0.0; crate::terrain::HEIGHTMAP_SAMPLE_COUNT];
+            let path = terrain_path(output_directory, tile);
+            write_sampled_tile(source_bounds, grid, tile, max_zoom, &heights, &path)?;
+            let finished = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(progress) = progress {
+                progress(TileWriteProgress {
+                    tile,
+                    completed: finished,
+                    total,
+                });
+            }
+        }
+        if shared_tiles.is_empty() {
+            drop(metadata_source);
+            (pooled_tiles, shared_tiles, None)
+        } else {
+            (pooled_tiles, shared_tiles, Some(metadata_source))
+        }
+    } else {
+        drop(metadata_source);
+        (tiles.clone(), Vec::new(), None)
+    };
+
+    if !pooled_tiles.is_empty() {
+        let next_index = AtomicUsize::new(0);
+        let first_error = Mutex::new(None::<CtbError>);
+        let pooled_workers = worker_count.min(pooled_tiles.len());
+
+        std::thread::scope(|scope| {
+            for _ in 0..pooled_workers {
+                scope.spawn(|| {
+                    let source = match source_factory() {
+                        Ok(source) => source,
+                        Err(error) => {
+                            if let Ok(mut slot) = first_error.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(error);
+                            }
+                            return;
+                        }
+                    };
+                    loop {
+                        if first_error.lock().is_ok_and(|error| error.is_some()) {
+                            return;
+                        }
+                        let index = next_index.fetch_add(1, Ordering::Relaxed);
+                        let Some(tile) = pooled_tiles.get(index).copied() else {
+                            return;
+                        };
+                        let path = terrain_path(output_directory, tile);
+                        let outcome = if options.resume && path.exists() {
+                            Ok(())
+                        } else {
+                            TerrainSamplePlan::from_grid(grid, tile)
+                                .and_then(|sample_plan| {
+                                    sample_plan
+                                        .sample_heights(source.as_ref(), ResamplingMethod::Average)
+                                })
+                                .and_then(|heights| {
+                                    write_sampled_tile(
+                                        source_bounds,
+                                        grid,
+                                        tile,
+                                        max_zoom,
+                                        &heights,
+                                        &path,
+                                    )
+                                })
+                        };
+                        if let Err(error) = outcome {
+                            if let Ok(mut slot) = first_error.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(error);
+                            }
+                            return;
+                        }
+                        let finished = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Some(progress) = progress {
+                            progress(TileWriteProgress {
+                                tile,
+                                completed: finished,
+                                total,
+                            });
+                        }
+                    }
+                });
+            }
+        });
+        if let Ok(mut slot) = first_error.lock()
+            && let Some(error) = slot.take()
+        {
+            return Err(error);
+        }
     }
+
+    if let Some(scan_source) = kept_source {
+        let mut shared_tiles = shared_tiles;
+        shared_tiles.sort_by_key(|shared| (tiles[shared.key].zoom, shared.y_min(), shared.x_min()));
+        execute_shared_average_scan(
+            scan_source.as_ref(),
+            shared_tiles,
+            SharedScanOptions::with_workers(worker_count),
+            |key, heights| {
+                let tile = tiles[key];
+                let path = terrain_path(output_directory, tile);
+                write_sampled_tile(source_bounds, grid, tile, max_zoom, &heights, &path)?;
+                let finished = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Some(progress) = progress {
+                    progress(TileWriteProgress {
+                        tile,
+                        completed: finished,
+                        total,
+                    });
+                }
+                Ok(())
+            },
+        )?;
+    }
+
     Ok(plan)
 }
 

@@ -1,5 +1,19 @@
 # TODO
 
+## P74：低级别大窗口地形切片共享单遍扫描
+
+1. [x] 扩展 `RasterSource` 默认方法（`preferred_block_size`、`sampling_sample_bytes`）并在 `GeoTiffRasterSource` 与 `CachedRasterSource` 实现。
+2. [x] 在 `src/terrain_sampling.rs` 实现多级别共享单遍条带扫描、状态与条带内存上限控制、并行像元累加及早完成回调。
+3. [x] 在 `src/tileset.rs` 接入共享扫描分流（高 zoom 小窗口沿用原池，低 zoom 大窗口走共享单遍扫描，保持 `--resume`/进度/小图工厂打开次数不变）。
+4. [x] 补充单元与集成测试，验证各类样本类型、NoData、投影越界、强制分条带/分批、单遍读取计数与错误传播。
+5. [x] 在 `big.tif`（27000×22000）与 `huge.tif`（81000×66000）上逐瓦片校验解压载荷字节一致，记录加速比与峰值 RSS，并运行全目标测试。
+
+## P73：升级 TIFF 读取依赖并复测大栅格
+
+1. [x] 核对上游发布版本，使用 Cargo CLI 升级并验证锁文件。
+2. [x] 用同规格 Float32 GeoTIFF 复测第 0、4、9 级瓦片，验证整窗上限和分块读取。
+3. [x] 执行全目标测试，记录版本和验证结果。
+
 ## P68：英文主 README 与 GitHub 项目描述
 
 1. [x] 将主 README 改为英文，并新增可互相跳转的中文 README。

@@ -221,6 +221,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fearless_simd"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
+
+[[package]]
 name = "flate2"
 version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -268,12 +274,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7bddf1f3cee6f1a3ec78eabba1288418c33cdf30829642dd91c10e7f3f98ac12"
 
 [[package]]
-name = "geotiff-reader"
-version = "0.11.1"
+name = "geotiff-core"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b3e65addcf8c1c4d1f35256706afb71f6b9cbb9da3183dcca6f353512673b53"
+checksum = "e7a28f93568d11a4eb3d0dca017dc65ef57de238ef5f9a538f8a336c2c461df9"
+
+[[package]]
+name = "geotiff-reader"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a87c60fb598459c8faa94b288708684072def25358d9ee320f5a56790c61667d"
 dependencies = [
- "geotiff-core",
+ "geotiff-core 0.12.0",
  "ndarray",
  "thiserror",
  "tiff-reader",
@@ -285,11 +297,11 @@ version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd2a5f6387d1928df9d15905c4e282385d7d6b43e47ab0d38ba1bfb9fccc9337"
 dependencies = [
- "geotiff-core",
+ "geotiff-core 0.11.1",
  "ndarray",
  "tempfile",
  "thiserror",
- "tiff-core",
+ "tiff-core 0.11.1",
  "tiff-writer",
 ]
 
@@ -805,10 +817,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "tiff-reader"
-version = "0.11.1"
+name = "tiff-core"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ffd1e5c429933529ac05102f1105f02c45350dd8be1cc5ec5195c4eda229784a"
+checksum = "5e0a7a3a0eac265cff911c7b98d84be39f4d6f29df74d48c1749d01f7f0367ad"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "tiff-reader"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb7811b6fe955f35454e16c7b2b5d3d096b545505c03f5734f48c0aff134deb9"
 dependencies = [
  "flate2",
  "image-webp",
@@ -819,10 +840,10 @@ dependencies = [
  "ndarray",
  "parking_lot",
  "rayon",
- "ruzstd",
  "thiserror",
- "tiff-core",
+ "tiff-core 0.12.0",
  "weezl",
+ "zrip",
  "zune-core",
  "zune-jpeg",
 ]
@@ -839,7 +860,7 @@ dependencies = [
  "lerc-writer",
  "ruzstd",
  "thiserror",
- "tiff-core",
+ "tiff-core 0.11.1",
  "weezl",
 ]
 
@@ -948,6 +969,43 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zrip"
+version = "0.8.38"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25d43ca11f6db9a3e1ad73591c20c342aacafbb70b71f76f8fb79a503c0021bc"
+dependencies = [
+ "zrip-core",
+ "zrip-decode",
+ "zrip-encode",
+]
+
+[[package]]
+name = "zrip-core"
+version = "0.14.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8856878f4715c1f7a8ba869fbf4a5769cdd7983e1955bcae44443581d35b309"
+
+[[package]]
+name = "zrip-decode"
+version = "0.8.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "276c76ef69db206269cfa373e8b62e4f9daebde8623d12400269f77f4ef98aa0"
+dependencies = [
+ "fearless_simd",
+ "zrip-core",
+]
+
+[[package]]
+name = "zrip-encode"
+version = "0.10.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2fe7c1465e324b5ccb9f0faffada72c93c2a452c3ac1463d031748146f13898"
+dependencies = [
+ "fearless_simd",
+ "zrip-core",
+]
 
 [[package]]
 name = "zune-core"

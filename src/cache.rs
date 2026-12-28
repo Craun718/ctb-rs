@@ -242,6 +242,18 @@ impl<S: RasterSource> RasterSource for CachedRasterSource<S> {
             samples: RasterSamples::F64(samples),
         })
     }
+
+    fn preferred_block_size(&self, level: &SamplingLevel) -> Option<(u32, u32)> {
+        self.source.preferred_block_size(level)
+    }
+
+    fn sampling_sample_bytes(&self, level: &SamplingLevel) -> usize {
+        if self.capacity == 0 || (level.metadata.no_data.is_some() && !self.cache_nodata) {
+            self.source.sampling_sample_bytes(level)
+        } else {
+            std::mem::size_of::<f64>()
+        }
+    }
 }
 
 #[cfg(test)]

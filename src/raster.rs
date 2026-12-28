@@ -422,6 +422,19 @@ pub trait RasterSource: Send + Sync {
         }
         self.read_window(request)
     }
+
+    /// Native storage block dimensions `(width, height)` for the given sampling
+    /// level, when known. Callers may align strip reads to these dimensions to
+    /// reduce repeated block decoding.
+    fn preferred_block_size(&self, _level: &SamplingLevel) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// Bytes occupied per sample in the `RasterSamples` returned by
+    /// `read_sampling_window` for the given level.
+    fn sampling_sample_bytes(&self, _level: &SamplingLevel) -> usize {
+        std::mem::size_of::<f64>()
+    }
 }
 
 #[cfg(test)]
