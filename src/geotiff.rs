@@ -168,8 +168,9 @@ impl GeoTiffRasterSource {
                 }
             }
             RasterData::Vrt(file) if file.band_sample_type() == RasterSampleType::Float32 => {
-                return Err(CtbError::UnsupportedRaster(
-                    "Float32 sampling is only implemented for GeoTIFF sources".to_owned(),
+                let samples = self.read_samples(level, request)?;
+                return Ok(RasterSamples::Float32(
+                    samples.into_iter().map(|sample| sample as f32).collect(),
                 ));
             }
             RasterData::Vrt(_) => {}
