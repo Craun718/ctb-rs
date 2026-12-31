@@ -207,20 +207,13 @@ impl VrtReader {
         let count = width
             .checked_mul(height)
             .ok_or(CtbError::InvalidRasterWindow)?;
-        let mut output = vec![0.0_f64; count];
-        let mut contributed = false;
+        let mut output = vec![self.band.no_data.unwrap_or(0.0); count];
         for source in &self.sources {
             let Some(destination) = source.definition.destination_rect.intersection(requested)
             else {
                 continue;
             };
-            contributed = true;
             source.copy_into(destination, requested.width, &mut output)?;
-        }
-        if !contributed {
-            return Err(CtbError::RasterRead(
-                "no VRT sources contribute to the requested window".to_owned(),
-            ));
         }
         Ok(output)
     }
@@ -911,7 +904,17 @@ mod tests {
                 height: 2,
                 overview: 0,
             })?,
-            vec![0.0, 0.0, 13.0, 0.0, 0.0, 19.0, 21.0, 0.0]
+            vec![999.0, 999.0, 13.0, 999.0, 999.0, 19.0, 21.0, 999.0]
+        );
+        assert_eq!(
+            reader.read_window(WindowRequest {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 2,
+                overview: 0,
+            })?,
+            vec![999.0, 999.0]
         );
         fs::remove_dir_all(directory)?;
         Ok(())
