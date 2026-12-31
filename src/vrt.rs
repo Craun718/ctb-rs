@@ -955,6 +955,27 @@ mod tests {
                 expected
             );
         }
+        // Use the public VRT source and cross two one-pixel cache blocks.
+        {
+            use crate::{
+                cache::CachedRasterSource, geotiff::GeoTiffRasterSource, raster::RasterSource,
+            };
+
+            let cached = CachedRasterSource::new(GeoTiffRasterSource::open(&vrt)?, 2, 1);
+            let request = WindowRequest {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 1,
+                overview: 0,
+            };
+            for _ in 0..2 {
+                assert_eq!(
+                    cached.read_window(request)?.samples.into_f64(),
+                    vec![0.0, 13.0]
+                );
+            }
+        }
         fs::remove_dir_all(directory)?;
         Ok(())
     }
