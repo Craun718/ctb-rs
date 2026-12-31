@@ -196,6 +196,13 @@ impl VrtReader {
     }
 
     pub fn read_window(&self, request: WindowRequest) -> Result<Vec<f64>, CtbError> {
+        if request.width == 0
+            || request.height == 0
+            || request.width > self.width.saturating_sub(request.x)
+            || request.height > self.height.saturating_sub(request.y)
+        {
+            return Err(CtbError::InvalidRasterWindow);
+        }
         let requested = PixelRect {
             x: request.x,
             y: request.y,
@@ -288,7 +295,9 @@ impl OpenedSource {
                         "VRT source window is smaller than its declared rectangle".to_owned(),
                     ));
                 };
-                if definition.no_data.is_some_and(|no_data| no_data == *sample) {
+                if definition.no_data.is_some_and(|no_data| {
+                    no_data == *sample || (no_data.is_nan() && sample.is_nan())
+                }) {
                     continue;
                 }
                 let value = sample.mul_add(definition.scale_ratio, definition.scale_offset);
@@ -915,6 +924,93 @@ mod tests {
                 overview: 0,
             })?,
             vec![999.0, 999.0]
+        );
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_direct_and_nested_windows() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = temporary_directory("window-bounds")?;
+        let inner = directory.join("inner.vrt");
+        fs::write(&inner, vrt_xml(1, 1, "<NoDataValue>999</NoDataValue>"))?;
+        let reader = VrtReader::open(&inner)?;
+        for (x, y, width, height) in [
+            (1, 0, 1, 1),
+            (0, 1, 1, 1),
+            (0, 0, 2, 1),
+            (0, 0, 1, 2),
+            (0, 0, 0, 1),
+            (0, 0, 1, 0),
+        ] {
+            assert!(matches!(
+                reader.read_window(WindowRequest {
+                    x,
+                    y,
+                    width,
+                    height,
+                    overview: 0,
+                }),
+                Err(CtbError::InvalidRasterWindow)
+            ));
+        }
+        let request = WindowRequest {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            overview: 0,
+        };
+        assert_eq!(reader.read_window(request)?, vec![999.0]);
+
+        let outer = directory.join("outer.vrt");
+        fs::write(
+            &outer,
+            vrt_xml(
+                1,
+                1,
+                &complex_source("inner.vrt", (1, 0, 1, 1), (0, 0, 1, 1)),
+            ),
+        )?;
+        assert!(matches!(
+            VrtReader::open(&outer)?.read_window(request),
+            Err(CtbError::InvalidRasterWindow)
+        ));
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn nested_nan_nodata_preserves_overlapping_valid_samples()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = temporary_directory("nested-nan")?;
+        write_source(&directory.join("source.tif"))?;
+        let inner = directory.join("inner.vrt");
+        fs::write(
+            &inner,
+            vrt_xml(
+                2,
+                1,
+                &format!(
+                    "<NoDataValue>NaN</NoDataValue>{}",
+                    complex_source("source.tif", (0, 0, 1, 1), (0, 0, 1, 1))
+                ),
+            ),
+        )?;
+        let outer = directory.join("outer.vrt");
+        let valid = complex_source("source.tif", (0, 0, 1, 1), (0, 0, 1, 1));
+        let uncovered = complex_source("inner.vrt", (1, 0, 1, 1), (0, 0, 1, 1))
+            .replace("<NODATA>5</NODATA>", "<NODATA>NaN</NODATA>");
+        fs::write(&outer, vrt_xml(1, 1, &format!("{valid}{uncovered}")))?;
+        assert_eq!(
+            VrtReader::open(&outer)?.read_window(WindowRequest {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                overview: 0,
+            })?,
+            vec![1.0]
         );
         fs::remove_dir_all(directory)?;
         Ok(())
