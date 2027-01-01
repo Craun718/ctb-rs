@@ -235,3 +235,7 @@ Byte-for-byte verification on z12→z0 (811 decompressed `.terrain` payloads plu
 (4.94 s, peak RSS ~1.44 GB) and `huge.tif` (41.59 s, peak RSS ~1.71 GB).
 Because `huge.tif` z12→z0 exceeds the 128 MiB `ActivePixel` batch budget, it
 runs in 2 passes over the 21 GB uncompressed raster (~22 s per pass).
+
+## 11. VRT correctness regressions
+
+Preserve the existing VRT interface and sampling algorithm: use Float32 sampling for Float32 bands (#7), compute destination indices relative to the requested window (#8), and initialize uncovered windows to the declared band NoData or GDAL's default zero (#9). Verify each independently with focused raster window regression tests. For #8, exercise the same multi-source VRT via `GeoTiffRasterSource` wrapped in `CachedRasterSource` with one-pixel blocks, checking a cross-block window twice (cold and cached reads).

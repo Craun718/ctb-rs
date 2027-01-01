@@ -215,7 +215,7 @@ impl VrtReader {
                 continue;
             };
             contributed = true;
-            source.copy_into(destination, requested.width, &mut output)?;
+            source.copy_into(destination, requested, &mut output)?;
         }
         if !contributed {
             return Err(CtbError::RasterRead(
@@ -230,7 +230,7 @@ impl OpenedSource {
     fn copy_into(
         &self,
         destination: PixelRect,
-        destination_width: u32,
+        requested: PixelRect,
         output: &mut [f64],
     ) -> Result<(), CtbError> {
         let definition = &self.definition;
@@ -300,9 +300,9 @@ impl OpenedSource {
                 }
                 let value = sample.mul_add(definition.scale_ratio, definition.scale_offset);
                 let output_index = usize::try_from(
-                    u64::from(destination_y)
-                        .checked_mul(u64::from(destination_width))
-                        .and_then(|value| value.checked_add(u64::from(destination_x)))
+                    u64::from(destination_y - requested.y)
+                        .checked_mul(u64::from(requested.width))
+                        .and_then(|value| value.checked_add(u64::from(destination_x - requested.x)))
                         .ok_or(CtbError::RasterRead(
                             "VRT destination sample offset overflow".to_owned(),
                         ))?,
@@ -939,6 +939,43 @@ mod tests {
             })?,
             vec![1.0, 3.0, 5.0, 7.0]
         );
+        for (x, y, width, height, expected) in [
+            (2, 0, 2, 2, vec![5.0, 7.0, 13.0, 15.0]),
+            (0, 1, 4, 1, vec![9.0, 0.0, 13.0, 15.0]),
+            (1, 1, 2, 1, vec![0.0, 13.0]),
+        ] {
+            assert_eq!(
+                reader.read_window(WindowRequest {
+                    x,
+                    y,
+                    width,
+                    height,
+                    overview: 0,
+                })?,
+                expected
+            );
+        }
+        // Use the public VRT source and cross two one-pixel cache blocks.
+        {
+            use crate::{
+                cache::CachedRasterSource, geotiff::GeoTiffRasterSource, raster::RasterSource,
+            };
+
+            let cached = CachedRasterSource::new(GeoTiffRasterSource::open(&vrt)?, 2, 1);
+            let request = WindowRequest {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 1,
+                overview: 0,
+            };
+            for _ in 0..2 {
+                assert_eq!(
+                    cached.read_window(request)?.samples.into_f64(),
+                    vec![0.0, 13.0]
+                );
+            }
+        }
         fs::remove_dir_all(directory)?;
         Ok(())
     }
