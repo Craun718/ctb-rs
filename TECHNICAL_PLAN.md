@@ -238,8 +238,12 @@ runs in 2 passes over the 21 GB uncompressed raster (~22 s per pass).
 
 ## 11. VRT correctness regressions
 
-Preserve the existing VRT interface and sampling algorithm: use Float32 sampling for Float32 bands (#7), compute destination indices relative to the requested window (#8), and initialize uncovered windows to the declared band NoData or GDAL's default zero (#9). Verify each independently with focused raster window regression tests.
+Preserve the existing VRT interface and sampling algorithm: use Float32 sampling for Float32 bands (#7), compute destination indices relative to the requested window (#8), and initialize uncovered windows to the declared band NoData or GDAL's default zero (#9). Verify each independently with focused raster window regression tests. For #8, exercise the same multi-source VRT via `GeoTiffRasterSource` wrapped in `CachedRasterSource` with one-pixel blocks, checking a cross-block window twice (cold and cached reads).
 
 ### 11.1 Uncovered VRT window review follow-up (#9)
 
 Before allocating output, reject zero-sized or out-of-bounds windows with the existing InvalidRasterWindow error, including nested source requests. Valid uncovered requests still return the declared band background. ComplexSource skips source NoData before scale/offset, including when both the declared value and sample are NaN. Verify direct invalid windows, a nested out-of-bounds source request, and overlapping sources where an uncovered NaN background must not erase a previous valid sample.
+
+### 11.2 Integration of window offsets and NoData (#8, #9)
+
+Preserve request-relative destination coordinates from #8 and the declared background from #9. Verify a nonzero X/Y window containing both a valid sample and uncovered NoData, as well as a fully uncovered nonzero window. Keep source precedence, bounds checking, and cache regression coverage unchanged.
