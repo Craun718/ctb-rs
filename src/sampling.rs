@@ -377,7 +377,7 @@ fn extrema_at(
             });
         }
     }
-    Ok(result.map_or(0.0, |value| value))
+    Ok(result.unwrap_or(0.0))
 }
 
 fn average_at(

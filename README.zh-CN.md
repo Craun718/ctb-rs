@@ -36,34 +36,44 @@
 
 ## 命令行工具
 
-四个工具均与原版同名，`--version` 输出当前项目版本 `0.1.0`；C++ CTB 基准程序仍固定为
-`0.4.1`。仅在 `v0.1.x` 中保证 ctb-rs 与 C++ CTB 输出相同；版本号不作为更广泛
-Rust 与 C++ 的兼容性断言。
+本地构建和安装都包含 `ctb-rs`。直接运行、传入 `-h` 或 `--help` 可查看四个工具及其使用示例。
+`-V` 或 `--version` 输出 Cargo 包版本，其余参数返回非零退出码。请直接调用各工具，例如 `ctb-tile --help`。
+
+四个工具沿用原版名称，`--version` 输出 Rust 包版本。C++ 基准版本固定为 `0.4.1`。
 
 ### `ctb-tile`
 
-从 proj4rs 可解析 EPSG 的 GeoTIFF 或 VRT DEM 生成 `{z}/{x}/{y}.terrain` 切片，计算与源分辨率
-匹配的最大 zoom，并自顶向下生成所有重叠切片；也支持以 GeoTIFF（GTiff）作为输出格式。
-EPSG:4326 与 EPSG:3857 使用内建公式，其它 EPSG 输入通过 proj4rs 重投影到目标 CTB
-profile；任意 WKT 输入不在当前支持范围内。
+从 GeoTIFF 或 VRT DEM 生成 `{z}/{x}/{y}.terrain` 切片，使用 `-f GTiff` 可输出 GeoTIFF。
+默认最大 zoom 由源栅格在目标网格坐标系下的分辨率决定。运行前请先创建输出目录。
 
 ```sh
+mkdir -p ./terrain-tiles
 ctb-tile --output-dir ./terrain-tiles dem.tif
 ```
 
-主要选项：
+两种输出格式都根据所选的网格类型确定默认尺寸。
 
-```bash
+| 参数 | Geodetic（默认） | Mercator |
+| --- | ---: | ---: |
+| 默认网格边长（像素） | 65 | 256 |
+| Terrain 高度图尺寸 | 65×65 | 65×65 |
+| GTiff 默认输出尺寸 | 65×65 | 256×256 |
+
+`-t` 设置网格边长。Terrain 要求边长至少为 65 像素，始终读取左上角的 65×65 个像素。
+GTiff 按网格尺寸输出，最小边长为 2 像素。`-r` 和 `-n` 仅对 GTiff 生效。
+Terrain 固定使用平均重采样，传入创建选项会报错。
+
+```text
 -o, --output-dir <dir>          输出目录（默认当前目录）
 -f, --output-format <format>    Terrain（默认）或 GTiff
 -p, --profile <profile>         geodetic（默认）或 mercator
--t, --tile-size <size>          像素边长，Terrain 固定 65，栅格默认 256
+-t, --tile-size <size>          网格边长（像素，默认值取决于网格类型）
 -s, --start-zoom <zoom>         起始（最高）zoom，默认源推导最大值
 -e, --end-zoom <zoom>           结束（最低）zoom，默认 0
--r, --resampling-method <name>  重采样算法，默认 average
--n, --creation-option <opt>     GDAL 创建选项，形式 NAME=VALUE，可多次指定
--z, --error-threshold <px>      近似变换误差阈值，默认 0.125
--m, --warp-memory <bytes>       warp 内存上限，0 用默认值
+-r, --resampling-method <name>  GTiff 重采样算法（默认 average）
+-n, --creation-option <opt>     GTiff 创建选项，可多次指定 NAME=VALUE
+-z, --error-threshold <px>      仅支持默认值 0.125
+-m, --warp-memory <bytes>       仅支持默认值 0
 -c, --thread-count <count>      工作线程数，非正值按 CPU 数
 -R, --resume                    不覆盖已写出的最终切片
     --no-layerjson              不为地形输出生成 layer.json
@@ -84,7 +94,7 @@ ctb-info --show-heights ./terrain-tiles/0/0/0.terrain
 把 `.terrain` 切片导出为 GeoTIFF。terrain 文件不含自身位置，需通过参数指定 zoom 与 TMS 坐标。
 
 ```sh
-ctb-export -i ./0/0/0.terrain -z 0 -x 0 -y 0 -o tile.tif
+ctb-export -i ./terrain-tiles/0/0/0.terrain -z 0 -x 0 -y 0 -o tile.tif
 ```
 
 ### `ctb-extents`
@@ -92,24 +102,29 @@ ctb-export -i ./0/0/0.terrain -z 0 -x 0 -y 0 -o tile.tif
 把源 DEM 会覆盖到的切片范围按 zoom 输出为 GeoJSON 文件。
 
 ```sh
+mkdir -p ./extents
 ctb-extents --output-dir ./extents dem.tif
 ```
 
 ## 栅格格式
 
-输入支持 GeoTIFF（含 BigTIFF）与标准 VRT XML；输出支持 CTB Terrain 和 GeoTIFF。
-`.nc`、`.h5`、`.jp2` 等其它栅格输入会在写出任何切片前返回不支持错误。
+请使用单波段、正北朝上的 GeoTIFF（含 BigTIFF）或受支持的 VRT。
+不支持旋转或倾斜的地理变换，也不支持 `.nc`、`.h5`、`.jp2` 等格式。
+
+- VRT 需提供可识别的 EPSG 代码，例如 `<SRS>EPSG:4326</SRS>`。EPSG:4326 和 EPSG:3857 使用内建公式，其它受支持的 EPSG 代码通过 `proj4rs` 进行坐标转换。VRT 读取器不支持通用 WKT 解析。
+- VRT 支持显式声明 `SrcRect` 和 `DstRect` 的部分 `SimpleSource` 与 `ComplexSource` 功能。暂不支持 Warped VRT 和像元函数。`ctb-tile` 无法对声明为 Float32 的 VRT 波段采样，Float32 数据请使用 GeoTIFF。
+- VRT 合成时，未覆盖区域使用波段的 `NoDataValue` 填充，未声明时填零。`ComplexSource` 中被屏蔽的样本会保留原有像元值。
 
 ## 构建
 
-本项目使用 Rust 2024 edition，需要较新的 Rust 工具链（建议 1.85 及以上）。
+本项目使用 Rust 2024 edition，需要较新的 Rust 工具链。
 
 ```sh
 cargo build --release
 ```
 
-构建产物为四个二进制：`ctb-tile`、`ctb-info`、`ctb-export`、`ctb-extents`，位于
-`target/release/`。安装到用户 bin 目录：
+本地构建会在 `target/release/` 生成五个可执行文件。以下命令会安装全部五个文件。
+CI 发布包仅包含四个独立工具 `ctb-tile`、`ctb-info`、`ctb-export` 和 `ctb-extents`。
 
 ```sh
 cargo install --path .
@@ -117,7 +132,7 @@ cargo install --path .
 
 ## 测试
 
-集成测试覆盖四个 CLI 的核心路径，并生成临时 GeoTIFF/VRT 作为输入：
+集成测试覆盖使用说明入口和四个工具的核心路径，并生成临时 GeoTIFF 和 VRT 作为输入。
 
 ```sh
 cargo test

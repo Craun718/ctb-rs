@@ -223,9 +223,7 @@ impl RasterSource for GeoTiffRasterSource {
 
     fn overview_count(&self) -> u16 {
         match &self.data {
-            RasterData::GeoTiff(file) => {
-                u16::try_from(file.overview_count()).map_or(u16::MAX, |count| count)
-            }
+            RasterData::GeoTiff(file) => u16::try_from(file.overview_count()).unwrap_or(u16::MAX),
             RasterData::Vrt(_) => 0,
         }
     }
@@ -537,35 +535,50 @@ fn convert_native_sample_bytes(
         RasterSampleType::Signed8 => {
             samples.extend(bytes.iter().map(|value| f64::from(*value as i8)))
         }
-        RasterSampleType::Unsigned16 => samples.extend(bytes.chunks_exact(2).map(|value| {
-            f64::from(u16::from_ne_bytes(
-                value.try_into().expect("chunk has two bytes"),
-            ))
-        })),
-        RasterSampleType::Signed16 => samples.extend(bytes.chunks_exact(2).map(|value| {
-            f64::from(i16::from_ne_bytes(
-                value.try_into().expect("chunk has two bytes"),
-            ))
-        })),
-        RasterSampleType::Unsigned32 => samples.extend(bytes.chunks_exact(4).map(|value| {
-            f64::from(u32::from_ne_bytes(
-                value.try_into().expect("chunk has four bytes"),
-            ))
-        })),
-        RasterSampleType::Signed32 => samples.extend(bytes.chunks_exact(4).map(|value| {
-            f64::from(i32::from_ne_bytes(
-                value.try_into().expect("chunk has four bytes"),
-            ))
-        })),
-        RasterSampleType::Float32 => samples.extend(bytes.chunks_exact(4).map(|value| {
-            let bits = u32::from_ne_bytes(value.try_into().expect("chunk has four bytes"));
-            f64::from(f32::from_bits(bits))
-        })),
-        RasterSampleType::Float64 => samples.extend(
-            bytes
-                .chunks_exact(8)
-                .map(|value| f64::from_ne_bytes(value.try_into().expect("chunk has eight bytes"))),
-        ),
+        RasterSampleType::Unsigned16 => {
+            let (chunks, _) = bytes.as_chunks();
+            samples.extend(
+                chunks
+                    .iter()
+                    .map(|&value| f64::from(u16::from_ne_bytes(value))),
+            );
+        }
+        RasterSampleType::Signed16 => {
+            let (chunks, _) = bytes.as_chunks();
+            samples.extend(
+                chunks
+                    .iter()
+                    .map(|&value| f64::from(i16::from_ne_bytes(value))),
+            );
+        }
+        RasterSampleType::Unsigned32 => {
+            let (chunks, _) = bytes.as_chunks();
+            samples.extend(
+                chunks
+                    .iter()
+                    .map(|&value| f64::from(u32::from_ne_bytes(value))),
+            );
+        }
+        RasterSampleType::Signed32 => {
+            let (chunks, _) = bytes.as_chunks();
+            samples.extend(
+                chunks
+                    .iter()
+                    .map(|&value| f64::from(i32::from_ne_bytes(value))),
+            );
+        }
+        RasterSampleType::Float32 => {
+            let (chunks, _) = bytes.as_chunks();
+            samples.extend(
+                chunks
+                    .iter()
+                    .map(|&value| f64::from(f32::from_ne_bytes(value))),
+            );
+        }
+        RasterSampleType::Float64 => {
+            let (chunks, _) = bytes.as_chunks();
+            samples.extend(chunks.iter().copied().map(f64::from_ne_bytes));
+        }
     }
     Ok(samples)
 }
