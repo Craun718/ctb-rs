@@ -214,6 +214,7 @@ impl VrtReader {
         let count = width
             .checked_mul(height)
             .ok_or(CtbError::InvalidRasterWindow)?;
+        // GDAL initializes the band once, then overlays only contributing samples.
         let mut output = vec![self.band.no_data.unwrap_or(0.0); count];
         for source in &self.sources {
             let Some(destination) = source.definition.destination_rect.intersection(requested)
@@ -234,11 +235,59 @@ impl OpenedSource {
         output: &mut [f64],
     ) -> Result<(), CtbError> {
         let definition = &self.definition;
+        let source_end_x = i64::from(definition.source_rect.x + definition.source_rect.width);
+        let source_end_y = i64::from(definition.source_rect.y + definition.source_rect.height);
+        let scale_x =
+            f64::from(definition.source_rect.width) / f64::from(definition.destination_rect.width);
+        let scale_y = f64::from(definition.source_rect.height)
+            / f64::from(definition.destination_rect.height);
+        let map_source_coord = |dst: u32, dst_origin: u32, src_origin: u32, scale: f64| -> i64 {
+            f64::from(dst - dst_origin)
+                .mul_add(scale, f64::from(src_origin))
+                .floor() as i64
+        };
+        let min_x = map_source_coord(
+            destination.x,
+            definition.destination_rect.x,
+            definition.source_rect.x,
+            scale_x,
+        )
+        .max(i64::from(definition.source_rect.x));
+        let max_x = map_source_coord(
+            destination.x + destination.width - 1,
+            definition.destination_rect.x,
+            definition.source_rect.x,
+            scale_x,
+        )
+        .min(source_end_x - 1);
+        let min_y = map_source_coord(
+            destination.y,
+            definition.destination_rect.y,
+            definition.source_rect.y,
+            scale_y,
+        )
+        .max(i64::from(definition.source_rect.y));
+        let max_y = map_source_coord(
+            destination.y + destination.height - 1,
+            definition.destination_rect.y,
+            definition.source_rect.y,
+            scale_y,
+        )
+        .min(source_end_y - 1);
+        if min_x > max_x || min_y > max_y {
+            return Ok(());
+        }
+        let sub_x = u32::try_from(min_x).map_err(|_| CtbError::InvalidRasterWindow)?;
+        let sub_y = u32::try_from(min_y).map_err(|_| CtbError::InvalidRasterWindow)?;
+        let sub_width =
+            u32::try_from(max_x - min_x + 1).map_err(|_| CtbError::InvalidRasterWindow)?;
+        let sub_height =
+            u32::try_from(max_y - min_y + 1).map_err(|_| CtbError::InvalidRasterWindow)?;
         let source_request = WindowRequest {
-            x: definition.source_rect.x,
-            y: definition.source_rect.y,
-            width: definition.source_rect.width,
-            height: definition.source_rect.height,
+            x: sub_x,
+            y: sub_y,
+            width: sub_width,
+            height: sub_height,
             overview: 0,
         };
         let samples = match &self.raster {
@@ -252,37 +301,25 @@ impl OpenedSource {
             for column in 0..destination.width {
                 let destination_x = destination.x + column;
                 let destination_y = destination.y + row;
-                let relative_x = f64::from(destination_x - definition.destination_rect.x)
-                    .mul_add(
-                        f64::from(definition.source_rect.width)
-                            / f64::from(definition.destination_rect.width),
-                        f64::from(definition.source_rect.x),
-                    )
-                    .floor();
-                let relative_y = f64::from(destination_y - definition.destination_rect.y)
-                    .mul_add(
-                        f64::from(definition.source_rect.height)
-                            / f64::from(definition.destination_rect.height),
-                        f64::from(definition.source_rect.y),
-                    )
-                    .floor();
-                let source_x = relative_x as i64;
-                let source_y = relative_y as i64;
-                if source_x < i64::from(definition.source_rect.x)
-                    || source_y < i64::from(definition.source_rect.y)
-                    || source_x
-                        >= i64::from(definition.source_rect.x + definition.source_rect.width)
-                    || source_y
-                        >= i64::from(definition.source_rect.y + definition.source_rect.height)
-                {
+                let source_x = map_source_coord(
+                    destination_x,
+                    definition.destination_rect.x,
+                    definition.source_rect.x,
+                    scale_x,
+                );
+                let source_y = map_source_coord(
+                    destination_y,
+                    definition.destination_rect.y,
+                    definition.source_rect.y,
+                    scale_y,
+                );
+                if source_x < min_x || source_y < min_y || source_x > max_x || source_y > max_y {
                     continue;
                 }
                 let source_index = usize::try_from(
-                    (source_y - i64::from(definition.source_rect.y))
-                        .checked_mul(i64::from(definition.source_rect.width))
-                        .and_then(|value| {
-                            value.checked_add(source_x - i64::from(definition.source_rect.x))
-                        })
+                    (source_y - min_y)
+                        .checked_mul(i64::from(sub_width))
+                        .and_then(|value| value.checked_add(source_x - min_x))
                         .ok_or(CtbError::RasterRead(
                             "VRT source sample offset overflow".to_owned(),
                         ))?,
@@ -369,7 +406,6 @@ impl VrtDocument {
 
     fn parse(xml: &str) -> Result<Self, CtbError> {
         let mut reader = Reader::from_str(xml);
-        reader.config_mut().trim_text(true);
         let mut buffer = Vec::new();
         let mut document = None;
         loop {
@@ -643,10 +679,27 @@ fn parse_text(reader: &mut Reader<&[u8]>, end_name: &[u8]) -> Result<String, Ctb
                 let decoded = event
                     .decode()
                     .map_err(|error| CtbError::RasterRead(format!("invalid VRT text: {error}")))?;
-                let decoded = quick_xml::escape::unescape(&decoded).map_err(|error| {
-                    CtbError::RasterRead(format!("invalid VRT text escape: {error}"))
-                })?;
                 text.push_str(&decoded);
+            }
+            Ok(Event::GeneralRef(event)) => {
+                if let Some(character) = event.resolve_char_ref().map_err(|error| {
+                    CtbError::RasterRead(format!("invalid VRT character reference: {error}"))
+                })? {
+                    text.push(character);
+                } else {
+                    let name = event.decode().map_err(|error| {
+                        CtbError::RasterRead(format!("invalid VRT entity: {error}"))
+                    })?;
+                    let value = quick_xml::escape::resolve_xml_entity(&name).ok_or_else(|| {
+                        CtbError::RasterRead(format!("unknown VRT entity &{name};"))
+                    })?;
+                    text.push_str(value);
+                }
+            }
+            Ok(Event::CData(event)) => {
+                text.push_str(&event.decode().map_err(|error| {
+                    CtbError::RasterRead(format!("invalid VRT CDATA: {error}"))
+                })?);
             }
             Ok(Event::End(event)) if event.name().as_ref() == end_name => {
                 return Ok(text.trim().to_owned());
@@ -742,6 +795,11 @@ fn parse_geo_transform(text: &str) -> Result<[f64; 6], CtbError> {
     if parsed.len() != 6 {
         return Err(CtbError::RasterRead(
             "VRT GeoTransform must contain six values".to_owned(),
+        ));
+    }
+    if parsed[2] != 0.0 || parsed[4] != 0.0 {
+        return Err(CtbError::UnsupportedRaster(
+            "rotated or sheared VRT transforms are not supported".to_owned(),
         ));
     }
     let values = [
@@ -858,6 +916,17 @@ mod tests {
         )
     }
 
+    fn simple_source(filename: &str, size: u32) -> String {
+        format!(
+            r#"<SimpleSource>
+  <SourceFilename relativeToVRT="1">{filename}</SourceFilename>
+  <SourceBand>1</SourceBand>
+  <SrcRect xOff="0" yOff="0" xSize="{size}" ySize="{size}" />
+  <DstRect xOff="0" yOff="0" xSize="{size}" ySize="{size}" />
+</SimpleSource>"#
+        )
+    }
+
     fn complex_source(
         filename: &str,
         src: (u32, u32, u32, u32),
@@ -878,9 +947,186 @@ mod tests {
     }
 
     #[test]
+    fn resolves_xml_references_in_source_filenames() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = temporary_directory("filename")?;
+        let vrt = directory.join("source.vrt");
+        for (name, height) in [
+            ("a&b.tif", 120.0_f64),
+            ("ab.tif", 42.0),
+            ("a & b.tif", 120.0),
+        ] {
+            GeoTiffBuilder::new(1, 1)
+                .geographic_epsg(4326)
+                .pixel_scale(1.0, 1.0)
+                .origin(-1.0, 1.0)
+                .write_2d(
+                    directory.join(name),
+                    Array2::from_elem((1, 1), height).view(),
+                )?;
+        }
+        for name in [
+            "a&amp;b.tif",
+            "a&#38;b.tif",
+            "a&#x26;b.tif",
+            "a &amp; b.tif",
+            "<![CDATA[a&b.tif]]>",
+        ] {
+            fs::write(&vrt, vrt_xml(1, 1, &simple_source(name, 1)))?;
+            let reader = VrtReader::open(&vrt)?;
+            let pixel = WindowRequest {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                overview: 0,
+            };
+            assert_eq!(reader.read_window(pixel)?, [120.0], "{name}");
+        }
+        for name in ["a&unknown;b.tif", "a&#x110000;b.tif"] {
+            fs::write(&vrt, vrt_xml(1, 1, &simple_source(name, 1)))?;
+            assert!(matches!(
+                VrtReader::open(&vrt),
+                Err(CtbError::RasterRead(_))
+            ));
+        }
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reads_float32_vrt_sampling_window() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            geotiff::GeoTiffRasterSource,
+            raster::{RasterSamples, RasterSource},
+        };
+        let directory = temporary_directory("float32-samples")?;
+        let source = directory.join("source.tif");
+        let vrt = directory.join("float32.vrt");
+        let samples = ndarray::array![[0.0_f32, 4.0], [1.25, 2.5]];
+        GeoTiffBuilder::new(2, 2)
+            .geographic_epsg(4326)
+            .origin(-1.0, 1.0)
+            .pixel_scale(1.0, 1.0)
+            .nodata("5")
+            .write_2d(&source, samples.view())?;
+        let xml = vrt_xml(
+            3,
+            3,
+            &format!(
+                "<NoDataValue>5</NoDataValue>{}",
+                complex_source("source.tif", (0, 0, 2, 2), (0, 0, 2, 2))
+            ),
+        )
+        .replace("Float64", "Float32")
+        .replace("<ScaleRatio>2</ScaleRatio>", "<ScaleRatio>1</ScaleRatio>")
+        .replace(
+            "<ScaleOffset>1</ScaleOffset>",
+            "<ScaleOffset>0</ScaleOffset>",
+        );
+        fs::write(&vrt, xml)?;
+        let raster = GeoTiffRasterSource::open(&vrt)?;
+        let level = raster.sampling_level_for_ratio(1.0)?;
+        let window = raster.read_sampling_window(
+            &level,
+            WindowRequest {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+                overview: 0,
+            },
+        )?;
+        assert_eq!(raster.metadata().sample_type, RasterSampleType::Float32);
+        assert_eq!(raster.metadata().no_data, Some(5.0));
+        assert!(matches!(&window.samples, RasterSamples::Float32(_)));
+        assert_eq!(window.samples.into_f64(), vec![0.0, 4.0, 1.25, 2.5]);
+        let offset = raster.read_sampling_window(
+            &level,
+            WindowRequest {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+                overview: 0,
+            },
+        )?;
+        assert!(matches!(&offset.samples, RasterSamples::Float32(_)));
+        assert_eq!(offset.samples.into_f64(), vec![2.5, 5.0, 5.0, 5.0]);
+        let uncovered = raster.read_sampling_window(
+            &level,
+            WindowRequest {
+                x: 2,
+                y: 2,
+                width: 1,
+                height: 1,
+                overview: 0,
+            },
+        )?;
+        assert!(matches!(&uncovered.samples, RasterSamples::Float32(_)));
+        assert_eq!(uncovered.samples.into_f64(), vec![5.0]);
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
     fn resolves_epsg_from_authority_forms() -> Result<(), CtbError> {
         assert_eq!(resolve_vrt_epsg("EPSG:4326")?, 4326);
         assert_eq!(resolve_vrt_epsg("ID[\"EPSG\",3857]")?, 3857);
+        Ok(())
+    }
+
+    #[test]
+    fn offset_and_cached_vrt_windows_match_full_read() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            cache::CachedRasterSource, geotiff::GeoTiffRasterSource, raster::RasterSource,
+        };
+
+        let directory = temporary_directory("windows")?;
+        let vrt = directory.join("source.vrt");
+        write_source(&directory.join("source.tif"))?;
+        fs::write(&vrt, vrt_xml(4, 4, &simple_source("source.tif", 4)))?;
+        let reader = VrtReader::open(&vrt)?;
+        let full = reader.read_window(window(0, 0, 4, 4))?;
+        let mut strips = reader.read_window(window(0, 0, 4, 2))?;
+        strips.extend(reader.read_window(window(0, 2, 4, 2))?);
+        assert_eq!(strips, full);
+
+        let center = window(1, 1, 2, 2);
+        let expected = [5.0, 6.0, 9.0, 10.0];
+        assert_eq!(reader.read_window(center)?, expected);
+        let cached = CachedRasterSource::new(GeoTiffRasterSource::open(&vrt)?, 4, 2);
+        assert_eq!(cached.read_window(center)?.samples.into_f64(), expected);
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    fn window(x: u32, y: u32, width: u32, height: u32) -> WindowRequest {
+        WindowRequest {
+            x,
+            y,
+            width,
+            height,
+            overview: 0,
+        }
+    }
+
+    #[test]
+    fn nested_vrt_crops_a_nonzero_source_window() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = temporary_directory("nested")?;
+        write_source(&directory.join("source.tif"))?;
+        fs::write(
+            directory.join("inner.vrt"),
+            vrt_xml(4, 4, &simple_source("source.tif", 4)),
+        )?;
+        let outer = directory.join("outer.vrt");
+        let crop = complex_source("inner.vrt", (2, 1, 2, 2), (1, 1, 2, 2));
+        fs::write(&outer, vrt_xml(3, 3, &crop))?;
+        let reader = VrtReader::open(&outer)?;
+        assert_eq!(
+            reader.read_window(window(1, 1, 2, 2))?,
+            [13.0, 15.0, 21.0, 23.0]
+        );
+        fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -1037,6 +1283,55 @@ mod tests {
     }
 
     #[test]
+    fn vrt_gaps_and_transparent_overlays_preserve_the_background()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = temporary_directory("background")?;
+        write_source(&directory.join("source.tif"))?;
+        let vrt = directory.join("background.vrt");
+        let base = complex_source("source.tif", (0, 0, 2, 1), (0, 0, 2, 1));
+        let overlay = complex_source("source.tif", (1, 1, 2, 1), (0, 0, 2, 1));
+        for (nodata, background) in [("", 0.0), ("<NoDataValue>-9999</NoDataValue>", -9999.0)] {
+            fs::write(&vrt, vrt_xml(3, 1, &format!("{nodata}{base}{overlay}")))?;
+            let reader = VrtReader::open(&vrt)?;
+            assert_eq!(
+                reader.read_window(window(0, 0, 3, 1))?,
+                [1.0, 13.0, background]
+            );
+            assert_eq!(reader.read_window(window(2, 0, 1, 1))?, [background]);
+            assert!(matches!(
+                reader.read_window(window(3, 0, 1, 1)),
+                Err(CtbError::InvalidRasterWindow)
+            ));
+        }
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn nan_nodata_is_transparent_in_complex_sources() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = temporary_directory("nan")?;
+        let vrt = directory.join("source.vrt");
+        GeoTiffBuilder::new(1, 1)
+            .geographic_epsg(4326)
+            .pixel_scale(1.0, 1.0)
+            .origin(-1.0, 1.0)
+            .write_2d(
+                directory.join("nan.tif"),
+                Array2::from_elem((1, 1), f64::NAN).view(),
+            )?;
+        let source = complex_source("nan.tif", (0, 0, 1, 1), (0, 0, 1, 1))
+            .replace("<NODATA>5", "<NODATA>nan");
+        fs::write(
+            &vrt,
+            vrt_xml(1, 1, &format!("<NoDataValue>-9999</NoDataValue>{source}")),
+        )?;
+        let reader = VrtReader::open(&vrt)?;
+        assert_eq!(reader.read_window(window(0, 0, 1, 1))?, [-9999.0]);
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
     fn reads_multiple_sources_into_separate_destination_rectangles()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = temporary_directory("multi-source")?;
@@ -1094,6 +1389,22 @@ mod tests {
                     vec![0.0, 13.0]
                 );
             }
+        }
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_either_rotated_vrt_axis_before_opening_sources()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = temporary_directory("rotation")?;
+        let vrt = directory.join("rotated.vrt");
+        for transform in ["-1, 1, 0.01, 1, 0, -1", "-1, 1, 0, 1, -0.01, -1"] {
+            let xml = vrt_xml(1, 1, &simple_source("unopened.tif", 1))
+                .replace("-1, 1, 0, 1, 0, -1", transform);
+            fs::write(&vrt, xml)?;
+            assert!(matches!(VrtReader::open(&vrt),
+                Err(CtbError::UnsupportedRaster(message)) if message.contains("rotated")));
         }
         fs::remove_dir_all(directory)?;
         Ok(())

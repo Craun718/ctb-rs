@@ -1,5 +1,26 @@
 # TODO
 
+## P79：Pooled 地形瓦片行优先调度优化（P0）
+
+1. [x] 在技术方案第 15 节明确行优先执行顺序契约、接口范围与验证策略。
+2. [x] 在 `src/tileset.rs` 实现 `order_pooled_tiles_row_major`，接入 `write_heightmap_tileset_with_progress` 与 `write_heightmap_tileset_with_factory`，并补充单元测试。
+3. [x] 执行 `cargo fmt --all -- --check`、`cargo test` 与 Release 构建。
+4. [x] 对比改前基线验证 `guangxi_8_cities.tif`（11,589 瓦片）解压载荷与 `layer.json` 逐字节一致，并复测广西/喜马拉雅/Copernicus 耗时、I/O 读放大与峰值内存，记录验证结论。
+
+## P78：广西单行条带 LZW 重投影 DEM 性能分析
+
+1. [x] 在独立分支 `bench/guangxi-strip-profile` 提交 P77 复测基线记录，并补充第 14 节性能分析方案。
+2. [x] 按 zoom 级别拆分测算 `demo/guangxi_8_cities.tif`（z12→z0）的耗时、CPU 与内存分布，定位高/低 zoom 各自占比。
+3. [x] 开展线程数（`-c` 与 `RAYON_NUM_THREADS`）对照实验与 I/O 读放大统计（`rchar`/`syscr`），定位解码、缓存、重投影与线程争用瓶颈。
+4. [x] 结合源码读取与缓存逻辑分析根因，整理量化结论与候选优化方向并写入技术方案（不修改生产代码）。
+
+## P77：复测 C++ 与 Rust 性能对齐（Roadmap 第 3 项）
+
+1. [x] 汇总近期 GitHub Actions `ctb-benchmark` CI 实测结果（含 P74 前后对比）。
+2. [x] 在临时目录源码构建 C++ CTB 0.4.1（`d9c29b2`）Release 版与当前 Rust Release 版 `ctb-tile`。
+3. [x] 在本机多份真实 DEM（Copernicus COG、Himalaya DEM、广西 8 市 UTM DEM）上同参数对比耗时、峰值 RSS、瓦片数及解压载荷一致性。
+4. [x] 在技术方案与 TODO 中记录复测数据与结论，评估 Roadmap 第 3 项是否达成。
+
 ## P74：低级别大窗口地形切片共享单遍扫描
 
 1. [x] 扩展 `RasterSource` 默认方法（`preferred_block_size`、`sampling_sample_bytes`）并在 `GeoTiffRasterSource` 与 `CachedRasterSource` 实现。
@@ -96,10 +117,17 @@ P62 的内联候选在 12–6 级本地样本上中位耗时从 16.44 秒降至 
 
 ## P75：VRT 读取正确性
 
-1. [ ] 修复 Float32 VRT 采样类型并验证样本、NoData（#7）。
+1. [x] 修复 Float32 VRT 采样类型并验证样本、NoData（#7）。
 2. [ ] 修复非零请求窗口的局部下标，验证跨源和跨缓存块窗口（含重复读取）（#8）。
 3. [ ] 修复声明 NoData 的未覆盖像元和全空窗口并验证（#9）。
 
 4. [x] 按评审意见补充窗口边界校验及嵌套 VRT NaN NoData 跳过行为的回归测试（#9）。
 5. [ ] 通过 CI 验证新增回归测试和格式检查。
 6. [ ] 合并 #8 的窗口偏移与 #9 的 NoData 行为并验证非零起点部分/全未覆盖窗口。
+
+## P76：VRT 合成与地形瓦片生成修正
+
+1. [x] 在 `src/vrt.rs` 中解码 XML 实体/字符引用/CDATA 并拒绝旋转或倾斜的 GeoTransform，补充回归测试。
+2. [x] 在 `src/tileset.rs` / `src/terrain_sampling.rs` / `src/terrain.rs` 中统一投影覆盖范围规划、防止 child zoom 溢出、校验 Terrain 最小尺寸与 4,225 高度值长度。
+3. [x] 替换 `ctb-rs` 占位入口为工具总览，更新中英文 README（含 profile 默认值、CLI 限制与 Rust 1.88+ MSRV 说明）并清理 Clippy 警告。
+4. [x] 通过 `cargo fmt --all -- --check`、`cargo test --locked` 与 CI 验证。

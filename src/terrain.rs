@@ -52,15 +52,6 @@ pub enum WaterMask {
 }
 
 impl WaterMask {
-    fn bytes(&self) -> Result<Vec<u8>, CtbError> {
-        match self {
-            Self::AllLand => Ok(vec![0]),
-            Self::AllWater => Ok(vec![1]),
-            Self::Detailed(mask) if mask.len() == WATER_MASK_SIZE => Ok(mask.clone()),
-            Self::Detailed(mask) => Err(CtbError::InvalidWaterMaskLength(mask.len())),
-        }
-    }
-
     fn from_bytes(bytes: &[u8]) -> Result<Self, CtbError> {
         match bytes {
             [0] => Ok(Self::AllLand),
@@ -80,7 +71,18 @@ pub struct HeightmapTerrain {
 }
 
 impl HeightmapTerrain {
+    fn validate_height_count(actual: usize) -> Result<(), CtbError> {
+        if actual != HEIGHTMAP_SAMPLE_COUNT {
+            return Err(CtbError::InvalidTerrainPayloadLength {
+                expected: HEIGHTMAP_SAMPLE_COUNT,
+                actual,
+            });
+        }
+        Ok(())
+    }
+
     pub fn from_sampled_meters(heights: &[f64], children: ChildMask) -> Result<Self, CtbError> {
+        Self::validate_height_count(heights.len())?;
         let mut quantized = Vec::with_capacity(heights.len());
         for height in heights {
             quantized.push(encode_ctb_height(*height)?);
@@ -93,44 +95,35 @@ impl HeightmapTerrain {
         children: ChildMask,
         water_mask: WaterMask,
     ) -> Result<Self, CtbError> {
-        if heights.len() != HEIGHTMAP_SAMPLE_COUNT {
-            return Err(CtbError::InvalidTerrainPayloadLength {
-                expected: HEIGHTMAP_SAMPLE_COUNT,
-                actual: heights.len(),
-            });
-        }
-        water_mask.bytes()?;
-        Ok(Self {
+        let terrain = Self {
             heights,
             children,
             water_mask,
-        })
+        };
+        terrain.validated_payload_size()?;
+        Ok(terrain)
     }
 
     pub fn encode_raw(&self) -> Result<Vec<u8>, CtbError> {
-        let mut encoded = Vec::with_capacity(self.raw_payload_size()?);
+        let mut encoded = Vec::with_capacity(self.validated_payload_size()?);
         self.write_raw(&mut encoded)?;
         Ok(encoded)
     }
 
-    fn raw_payload_size(&self) -> Result<usize, CtbError> {
-        Ok(HEIGHTMAP_SAMPLE_COUNT * 2
-            + 1
-            + match &self.water_mask {
-                WaterMask::AllLand | WaterMask::AllWater => 1,
-                WaterMask::Detailed(mask) => {
-                    if mask.len() != WATER_MASK_SIZE {
-                        return Err(CtbError::InvalidWaterMaskLength(mask.len()));
-                    }
-                    WATER_MASK_SIZE
-                }
-            })
+    // Both fields are public and may have changed since construction.
+    fn validated_payload_size(&self) -> Result<usize, CtbError> {
+        Self::validate_height_count(self.heights.len())?;
+        match &self.water_mask {
+            WaterMask::AllLand | WaterMask::AllWater => Ok(COMPACT_PAYLOAD_SIZE),
+            WaterMask::Detailed(mask) if mask.len() == WATER_MASK_SIZE => Ok(DETAILED_PAYLOAD_SIZE),
+            WaterMask::Detailed(mask) => Err(CtbError::InvalidWaterMaskLength(mask.len())),
+        }
     }
 
     fn write_raw<W: Write>(&self, mut writer: W) -> Result<(), CtbError> {
         let mut heights = [0_u8; HEIGHTMAP_SAMPLE_COUNT * 2];
-        for (bytes, height) in heights.chunks_exact_mut(2).zip(&self.heights) {
-            bytes.copy_from_slice(&height.to_le_bytes());
+        for (bytes, height) in heights.as_chunks_mut().0.iter_mut().zip(&self.heights) {
+            *bytes = height.to_le_bytes();
         }
         writer
             .write_all(&heights)
@@ -157,8 +150,8 @@ impl HeightmapTerrain {
         }
 
         let mut heights = Vec::with_capacity(HEIGHTMAP_SAMPLE_COUNT);
-        for bytes in encoded[..HEIGHTMAP_SAMPLE_COUNT * 2].chunks_exact(2) {
-            heights.push(u16::from_le_bytes([bytes[0], bytes[1]]));
+        for &bytes in encoded[..HEIGHTMAP_SAMPLE_COUNT * 2].as_chunks().0 {
+            heights.push(u16::from_le_bytes(bytes));
         }
         let children = ChildMask(encoded[HEIGHTMAP_SAMPLE_COUNT * 2]);
         let water_mask = WaterMask::from_bytes(&encoded[HEIGHTMAP_SAMPLE_COUNT * 2 + 1..])?;
@@ -175,6 +168,7 @@ impl HeightmapTerrain {
     }
 
     pub fn encode_gzip(&self) -> Result<Vec<u8>, CtbError> {
+        self.validated_payload_size()?;
         let mut bytes = Vec::new();
         self.encode_gzip_to(&mut bytes)?;
         Ok(bytes)
@@ -202,6 +196,7 @@ impl HeightmapTerrain {
     }
 
     pub fn write_gzip(&self, path: impl AsRef<Path>) -> Result<(), CtbError> {
+        self.validated_payload_size()?;
         let file = fs::File::create(path.as_ref())
             .map_err(|error| CtbError::TerrainCompression(error.to_string()))?;
         self.encode_gzip_to(file)
@@ -338,6 +333,63 @@ mod tests {
             HeightmapTerrain::decode_gzip(&oversized),
             Err(CtbError::TooManyTerrainBytes)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn height_count_is_checked_before_quantization() {
+        assert_eq!(
+            HeightmapTerrain::from_sampled_meters(&[f64::NAN], ChildMask::empty()),
+            Err(CtbError::InvalidTerrainPayloadLength {
+                expected: HEIGHTMAP_SAMPLE_COUNT,
+                actual: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn encoding_rejects_short_and_long_heightmaps() {
+        for actual in [HEIGHTMAP_SAMPLE_COUNT - 1, HEIGHTMAP_SAMPLE_COUNT + 1] {
+            let terrain = HeightmapTerrain {
+                heights: vec![42; actual],
+                children: ChildMask::empty(),
+                water_mask: WaterMask::AllLand,
+            };
+            let error = CtbError::InvalidTerrainPayloadLength {
+                expected: HEIGHTMAP_SAMPLE_COUNT,
+                actual,
+            };
+            assert_eq!(terrain.encode_raw().err(), Some(error.clone()));
+            assert_eq!(terrain.encode_gzip().err(), Some(error));
+        }
+    }
+
+    #[test]
+    fn invalid_height_count_leaves_output_untouched() -> Result<(), Box<dyn std::error::Error>> {
+        let path =
+            std::env::temp_dir().join(format!("ctb-rs-invalid-{}.terrain", std::process::id()));
+        let mut terrain = HeightmapTerrain::new(
+            vec![9; HEIGHTMAP_SAMPLE_COUNT],
+            ChildMask::empty(),
+            WaterMask::AllLand,
+        )?;
+        terrain.write_gzip(&path)?;
+        let original = fs::read(&path)?;
+        for count in [HEIGHTMAP_SAMPLE_COUNT - 1, HEIGHTMAP_SAMPLE_COUNT + 1] {
+            terrain.heights.resize(count, 0);
+            let result = terrain.write_gzip(&path);
+            assert_eq!(fs::read(&path)?, original);
+            assert_eq!(
+                result,
+                Err(CtbError::InvalidTerrainPayloadLength {
+                    expected: HEIGHTMAP_SAMPLE_COUNT,
+                    actual: count,
+                })
+            );
+        }
+        fs::remove_file(&path)?;
+        assert!(terrain.write_gzip(&path).is_err());
+        assert!(!path.exists());
         Ok(())
     }
 

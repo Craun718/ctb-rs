@@ -95,8 +95,8 @@ fn gtiff_options(options: &[String]) -> Result<RasterGeoTiffWriteOptions, Box<dy
         }
     }
     if block_x.is_some() || block_y.is_some() {
-        let tile_width = block_x.map_or(256, |value| value);
-        let tile_height = block_y.map_or(256, |value| value);
+        let tile_width = block_x.unwrap_or(256);
+        let tile_height = block_y.unwrap_or(256);
         result.tile_size = Some((tile_width, tile_height));
     }
     Ok(result)
