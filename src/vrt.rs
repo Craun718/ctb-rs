@@ -958,6 +958,54 @@ mod tests {
     }
 
     #[test]
+    fn reads_float32_vrt_sampling_window() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            geotiff::GeoTiffRasterSource,
+            raster::{RasterSamples, RasterSource},
+        };
+        let directory = temporary_directory("float32-samples")?;
+        let source = directory.join("source.tif");
+        let vrt = directory.join("float32.vrt");
+        let samples = ndarray::array![[0.0_f32, 4.0], [1.25, 2.5]];
+        GeoTiffBuilder::new(2, 2)
+            .geographic_epsg(4326)
+            .origin(-1.0, 1.0)
+            .pixel_scale(1.0, 1.0)
+            .nodata("5")
+            .write_2d(&source, samples.view())?;
+        let xml = vrt_xml(
+            2,
+            2,
+            &format!(
+                "<NoDataValue>5</NoDataValue>{}",
+                complex_source("source.tif", (0, 0, 2, 2), (0, 0, 2, 2))
+            ),
+        )
+        .replace("Float64", "Float32")
+        .replace("<ScaleRatio>2</ScaleRatio>", "<ScaleRatio>1</ScaleRatio>")
+        .replace("<ScaleOffset>1</ScaleOffset>", "<ScaleOffset>0</ScaleOffset>");
+        fs::write(&vrt, xml)?;
+        let raster = GeoTiffRasterSource::open(&vrt)?;
+        let level = raster.sampling_level_for_ratio(1.0)?;
+        let window = raster.read_sampling_window(
+            &level,
+            WindowRequest {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+                overview: 0,
+            },
+        )?;
+        assert_eq!(raster.metadata().sample_type, RasterSampleType::Float32);
+        assert_eq!(raster.metadata().no_data, Some(5.0));
+        assert!(matches!(&window.samples, RasterSamples::Float32(_)));
+        assert_eq!(window.samples.into_f64(), vec![0.0, 4.0, 1.25, 2.5]);
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
     fn resolves_epsg_from_authority_forms() -> Result<(), CtbError> {
         assert_eq!(resolve_vrt_epsg("EPSG:4326")?, 4326);
         assert_eq!(resolve_vrt_epsg("ID[\"EPSG\",3857]")?, 3857);
