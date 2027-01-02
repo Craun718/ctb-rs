@@ -577,6 +577,7 @@ fn ctb_tile_excludes_vrt_nodata_from_terrain_averages() -> Result<(), Box<dyn st
     );
     let tile = HeightmapTerrain::read_gzip(directory.join("5/49/20.terrain"))?;
     // This pixel straddles the valid 120 m sample and the masked sample.
+    // Quantized height: (120 + 1000) * 5 = 5600.
     assert_eq!(tile.heights[36 * 65 + 51], 5600);
     fs::remove_dir_all(directory)?;
     Ok(())

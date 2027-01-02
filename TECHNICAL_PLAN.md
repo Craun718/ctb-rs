@@ -247,3 +247,18 @@ Before allocating output, reject zero-sized or out-of-bounds windows with the ex
 ### 11.2 Integration of window offsets and NoData (#8, #9)
 
 Preserve request-relative destination coordinates from #8 and the declared background from #9. Verify a nonzero X/Y window containing both a valid sample and uncovered NoData, as well as a fully uncovered nonzero window. Keep source precedence, bounds checking, and cache regression coverage unchanged.
+
+## 12. VRT composition and terrain tile generation fixes
+
+### 12.1 Scope and design
+
+1. **VRT XML & transform validation (`src/vrt.rs`)**: Remove global `trim_text(true)` and decode `Event::GeneralRef` (character references and named XML entities) and `Event::CData` inside `parse_text` before calling `trim()`, preserving internal whitespace around entity references. Reject rotated or sheared VRT `GeoTransform` values (`gt[2] != 0.0 || gt[4] != 0.0`) with `CtbError::UnsupportedRaster`.
+2. **Unified projected coverage planning (`src/tileset.rs`, `src/terrain_sampling.rs`)**: Extract `TilesetPlan::plan_with_coverage` so `from_raster`, `from_raster_with_tile_grid`, `write_heightmap_tileset_with_progress`, and `write_heightmap_tileset_with_factory` share the same transformed extent, unclipped resolution calculation, and natural maximum zoom for child masks. Guard `child_mask_for` against `u8` overflow with `checked_add(1)`. Validate `grid.tile_size() >= HEIGHTMAP_TILE_SIZE` in `TerrainSamplePlan::validate_grid_size` before planning or creating output directories.
+3. **Heightmap payload validation (`src/terrain.rs`, `src/error.rs`)**: Validate both height count (`4,225`) and water mask length in `validated_payload_size` before quantization, encoding, or creating output files.
+4. **CLI overview, docs, and Clippy cleanup (`src/main.rs`, `README*.md`, `src/geotiff.rs`, `src/sampling.rs`, `src/bin/ctb-tile.rs`)**: Replace the placeholder `ctb-rs` entry point with a tool overview (`-h`/`--help`, `-V`/`--version`). Document profile default grid sizes and CLI limitations in English and Chinese, noting Rust 1.88+ for `slice::as_chunks` / `as_chunks_mut`.
+
+### 12.2 Verification
+
+- All 157 tests pass (`cargo test --locked --all-targets`), `cargo fmt --all -- --check` and Clippy with warnings denied pass.
+- Copernicus DEM output matches `ecced80` across all 11,391 terrain payloads (zooms 0–14) and `layer.json`.
+- Gap reproduction from #9 returns `100, 100, -9999, -9999, 200, 200` for both VRT and GeoTIFF outputs.

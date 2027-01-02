@@ -103,7 +103,7 @@ Use a single-band, north-up GeoTIFF (including BigTIFF) or a supported VRT. Rota
 
 ## Build
 
-This project uses Rust 2024 edition and requires a recent Rust toolchain.
+This project uses Rust 2024 edition and requires a recent Rust toolchain (1.88 or later).
 
 ```sh
 cargo build --release

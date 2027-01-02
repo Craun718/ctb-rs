@@ -103,3 +103,10 @@ P62 的内联候选在 12–6 级本地样本上中位耗时从 16.44 秒降至 
 4. [x] 按评审意见补充窗口边界校验及嵌套 VRT NaN NoData 跳过行为的回归测试（#9）。
 5. [ ] 通过 CI 验证新增回归测试和格式检查。
 6. [ ] 合并 #8 的窗口偏移与 #9 的 NoData 行为并验证非零起点部分/全未覆盖窗口。
+
+## P76：VRT 合成与地形瓦片生成修正
+
+1. [x] 在 `src/vrt.rs` 中解码 XML 实体/字符引用/CDATA 并拒绝旋转或倾斜的 GeoTransform，补充回归测试。
+2. [x] 在 `src/tileset.rs` / `src/terrain_sampling.rs` / `src/terrain.rs` 中统一投影覆盖范围规划、防止 child zoom 溢出、校验 Terrain 最小尺寸与 4,225 高度值长度。
+3. [x] 替换 `ctb-rs` 占位入口为工具总览，更新中英文 README（含 profile 默认值、CLI 限制与 Rust 1.88+ MSRV 说明）并清理 Clippy 警告。
+4. [x] 通过 `cargo fmt --all -- --check`、`cargo test --locked` 与 CI 验证。

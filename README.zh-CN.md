@@ -117,7 +117,7 @@ ctb-extents --output-dir ./extents dem.tif
 
 ## 构建
 
-本项目使用 Rust 2024 edition，需要较新的 Rust 工具链。
+本项目使用 Rust 2024 edition，需要较新的 Rust 工具链（1.88 及以上）。
 
 ```sh
 cargo build --release
