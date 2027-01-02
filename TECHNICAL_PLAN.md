@@ -468,3 +468,94 @@ single-pass scan reads the file **1.0×** (`0.76 GiB`, 29,280 syscalls) in
    - Once P0 cuts `z10..z12` from ~58 s down toward single-digit seconds,
      parallelizing `plan_average_tile` and tile finalization removes the
      remaining serial bottleneck on reprojected DEMs.
+
+## 15. Row-major execution order for pooled heightmap tiles
+
+### 15.1 Scope and invariants
+
+Eliminate the ~204× cache-thrashing read amplification identified in Section
+14.4 on strip-organized GeoTIFFs by changing only the internal tile execution
+order of pooled heightmap tiles in `src/tileset.rs`:
+
+1. **Public `TilesetPlan` unchanged:** `TilesetPlan::from_raster*` and the
+   returned `TilesetPlan.levels` retain their exact existing tile lists and
+   ordering; `layer.json` output is unchanged.
+2. **Bit-for-bit identical output:** Every `.terrain` tile's heightmap samples,
+   child mask, atomic write path, and `--resume` skip behavior remain
+   identical.
+3. **Top-to-bottom row-major order:** Order the internal execution tile queue
+   by `(Reverse(zoom), Reverse(y), x)`. Because TMS `y` increases south-to-north
+   while north-up GeoTIFF row indices increase north-to-south, descending `y`
+   walks raster strips strictly top-to-bottom, and ascending `x` keeps all
+   workers within the same narrow horizontal strip band so every tile in a row
+   hits the shared 512 MiB decoded block cache.
+4. **Small-raster and shared-scan contracts preserved:** Small-raster factory
+   open counts (`1 + worker_count`) and P74 shared-scan batching (`(zoom,
+   y_min, x_min)`) remain unchanged. No new dependencies and no `unwrap()`.
+
+### 15.2 Interface and implementation design
+
+- Add a private helper `order_pooled_tiles_row_major(tiles: &mut [TileCoord])`
+  in `src/tileset.rs` sorting by `(Reverse(tile.zoom), Reverse(tile.y), tile.x)`.
+- Apply it to the internal `tiles` execution vector in both
+  `write_heightmap_tileset_with_progress` and
+  `write_heightmap_tileset_with_factory` (without mutating `plan.levels`).
+
+### 15.3 Test and verification strategy
+
+1. Unit tests in `src/tileset.rs`:
+   - Verify `order_pooled_tiles_row_major` sorts by `zoom` descending, `y`
+     descending, and `x` ascending.
+   - Verify `write_heightmap_tileset_with_progress` (`worker_count = 1`)
+     delivers `TileWriteProgress` in row-major top-to-bottom order while the
+     returned `TilesetPlan` preserves its existing column-major ordering.
+   - Verify on a cached strip-like `RasterSource` (where cache holds one tile
+     row of blocks but not a full column) that `write_heightmap_tileset_with_factory`
+     avoids per-column re-reads.
+2. Full test & format gate: `cargo fmt --all -- --check` and `cargo test`.
+3. Regression & benchmark verification:
+   - Compare decompressed `.terrain` payloads byte-for-byte and `layer.json`
+     against the pre-change `ecced80` Release binary on `demo/guangxi_8_cities.tif`
+     (`-s 12 -e 0`, 11,589 tiles).
+   - Measure before/after wall time, user/sys CPU, maxRSS, `rchar`, and `syscr`
+     on `demo/guangxi_8_cities.tif` (`-s 12 -e 0`, `-c 4` and `-c 32`, plus
+     per-zoom breakdown), and check for zero regression on `demo/himalaya_dem.tif`
+     (`-s 14 -e 1`, `-c 32`) and `tests/Copernicus_DSM_COG_10_N22_00_E108_00_DEM.tif`
+     (`-s 14 -e 0`, `-c 32`).
+
+### 15.4 Verification
+
+`cargo fmt --all -- --check` and all 141 tests passed (`115` lib including 3
+new row-major ordering & strip-cache unit tests, `1` `ctb-info`, `9`
+`ctb-tile`, `16` CLI).
+
+#### Byte-for-byte equivalence & head-to-head benchmark (`demo/guangxi_8_cities.tif`, `-s 12 -e 0`, 11,589 tiles)
+
+| Build / Mode | Wall | User CPU | Sys CPU | Max RSS | `rchar` | `syscr` | Payload diffs / `layer.json` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Baseline `ecced80` (`-c 32`) | 78.33 s (P75: 63.08 s) | 1,549.14 s | 65.54 s | 1,157,820 KiB | 153.60 GiB | 5,565,508 | baseline |
+| P0 Row-major (`-c 32`) | **29.95 s** (2.62× faster) | **123.69 s** (-92%) | 35.14 s | 1,334,032 KiB | **3.85 GiB** (-97.5%) | **139,128** (-97.5%) | **0 / identical** |
+| P0 Row-major (`-c 4`, default Rayon) | 34.66 s (vs C++ 222.86 s) | 112.58 s | 34.88 s | 894,012 KiB | 3.83 GiB | 138,564 | — |
+| P0 Row-major (`-c 4`, `RAYON_NUM_THREADS=4`) | **29.41 s** | **72.43 s** | **8.31 s** | 846,976 KiB | 3.75 GiB | 135,494 | — |
+| Reference C++ CTB 0.4.1 (`-c 32`, Section 13.3) | 52.70 s | 1,302.09 s | 66.51 s | 16,000,036 KiB | — | — | — |
+
+Per-zoom read amplification on `demo/guangxi_8_cities.tif` (`-c 32`, file size 0.742 GiB):
+- `z12` (8,614 tiles): `rchar` `86.12 GiB (116.0×)` → **`0.77 GiB (1.04×)`**; wall `33.81 s` → **`10.01 s`**; user `835.70 s` → **`38.73 s`**
+- `z11` (2,183 tiles): `rchar` `43.43 GiB (58.5×)` → **`0.76 GiB (1.02×)`**; wall `16.33 s` → **`6.11 s`**; user `427.57 s` → **`24.60 s`**
+- `z10` (570 tiles): `rchar` `21.84 GiB (29.4×)` → **`0.74 GiB (1.00×)`**; wall `8.18 s` → **`3.31 s`**; user `216.49 s` → **`18.14 s`**
+
+#### Regression check on tiled WGS84 DEMs
+
+| Dataset & args | Baseline wall (maxRSS) | P0 Row-major wall (maxRSS) | C++ CTB (Section 13.3) |
+| --- | ---: | ---: | ---: |
+| `Copernicus` `-s 14 -e 0 -c 4` (11,391 tiles) | 1.05 s (221,400 KiB) | **1.05 s** (191,900 KiB) | 1.90 s (543,532 KiB) |
+| `Copernicus` `-s 14 -e 0 -c 32` (11,391 tiles) | 0.49 s (320,764 KiB) | **0.45 s** (319,524 KiB) | 1.29 s (662,460 KiB) |
+| `himalaya_dem.tif` `-s 14 -e 1 -c 4` (222,671 tiles) | 29.15 s (1,141,608 KiB) | **28.47 s** (1,088,580 KiB) | 53.84 s (5,686,256 KiB) |
+| `himalaya_dem.tif` `-s 14 -e 1 -c 32` (222,671 tiles) | 10.17 s (1,751,396 KiB) | **9.01 s** (1,736,148 KiB) | 17.81 s (6,857,320 KiB) |
+
+Note: On `demo/guangxi_8_cities.tif`, `-c 4` with `RAYON_NUM_THREADS=4`
+(29.41 s, 8.31 s sys) slightly beats `-c 32` (29.95 s, 35.14 s sys), confirming
+Section 14.4's secondary finding that nested 32-worker × 32-Rayon lock/spin
+contention remains available for future P2/P3 tuning if needed. Across all
+tested CI and local datasets, `ctb-rs` now outperforms C++ CTB 0.4.1 by
+**1.25×–7.58×** (or **1.25×–6.43×** with default Rayon) with **2.07×–12× lower peak RSS**.

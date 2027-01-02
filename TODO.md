@@ -1,5 +1,12 @@
 # TODO
 
+## P79：Pooled 地形瓦片行优先调度优化（P0）
+
+1. [x] 在技术方案第 15 节明确行优先执行顺序契约、接口范围与验证策略。
+2. [x] 在 `src/tileset.rs` 实现 `order_pooled_tiles_row_major`，接入 `write_heightmap_tileset_with_progress` 与 `write_heightmap_tileset_with_factory`，并补充单元测试。
+3. [x] 执行 `cargo fmt --all -- --check`、`cargo test` 与 Release 构建。
+4. [x] 对比改前基线验证 `guangxi_8_cities.tif`（11,589 瓦片）解压载荷与 `layer.json` 逐字节一致，并复测广西/喜马拉雅/Copernicus 耗时、I/O 读放大与峰值内存，记录验证结论。
+
 ## P78：广西单行条带 LZW 重投影 DEM 性能分析
 
 1. [x] 在独立分支 `bench/guangxi-strip-profile` 提交 P77 复测基线记录，并补充第 14 节性能分析方案。
