@@ -146,29 +146,7 @@ impl TilesetPlan {
         start_zoom: Option<u8>,
         end_zoom: Option<u8>,
     ) -> Result<Self, CtbError> {
-        let bounds = metadata.transform.bounds(metadata.width, metadata.height)?;
-        let available_maximum = grid.zoom_for_resolution(metadata.transform.pixel_width)?;
-        let max_zoom = start_zoom.unwrap_or(available_maximum);
-        let min_zoom = end_zoom.unwrap_or(0);
-        if max_zoom > available_maximum || min_zoom > max_zoom {
-            return Err(CtbError::InvalidZoomRange {
-                start: max_zoom,
-                end: min_zoom,
-                maximum: available_maximum,
-            });
-        }
-        let mut levels = Vec::with_capacity(usize::from(max_zoom - min_zoom) + 1);
-        for zoom in min_zoom..=max_zoom {
-            let range = grid.tile_range_for_area(bounds, zoom)?;
-            let mut tiles = Vec::new();
-            for x in range.lower_left.x..=range.upper_right.x {
-                for y in range.lower_left.y..=range.upper_right.y {
-                    tiles.push(TileCoord { zoom, x, y });
-                }
-            }
-            levels.push(TilesetLevel { zoom, tiles });
-        }
-        Ok(Self { max_zoom, levels })
+        Self::from_raster_with_tile_grid(metadata, &grid, start_zoom, end_zoom)
     }
 
     /// Plan RasterTiler coverage against any built-in CTB Grid profile,
@@ -179,16 +157,28 @@ impl TilesetPlan {
         start_zoom: Option<u8>,
         end_zoom: Option<u8>,
     ) -> Result<Self, CtbError> {
-        let source_bounds = metadata.transform.bounds(metadata.width, metadata.height)?;
-        let transformed_bounds =
-            crate::raster::transform_bounds(source_bounds, &metadata.crs, &grid.crs())?;
-        let bounds = transformed_bounds
+        let (plan, _, _) = Self::plan_with_coverage(metadata, grid, start_zoom, end_zoom)?;
+        Ok(plan)
+    }
+
+    /// CTB uses the full transformed extent and natural maximum zoom for
+    /// child masks, independently of clipping and the requested output levels.
+    fn plan_with_coverage(
+        metadata: &RasterMetadata,
+        grid: &dyn TileGrid,
+        start_zoom: Option<u8>,
+        end_zoom: Option<u8>,
+    ) -> Result<(Self, Bounds, u8), CtbError> {
+        let native_bounds = metadata.transform.bounds(metadata.width, metadata.height)?;
+        let grid_crs = grid.crs();
+        let source_bounds = transform_bounds(native_bounds, &metadata.crs, &grid_crs)?;
+        let bounds = source_bounds
             .intersection(grid_bounds(grid)?)
             .ok_or(CtbError::RasterOutsideGrid)?;
-        let source_resolution = if metadata.crs == grid.crs() {
+        let source_resolution = if metadata.crs == grid_crs {
             metadata.transform.pixel_width.abs()
         } else {
-            bounds.width() / f64::from(metadata.width)
+            source_bounds.width() / f64::from(metadata.width)
         };
         let available_maximum = grid.zoom_for_resolution(source_resolution)?;
         let max_zoom = start_zoom.unwrap_or(available_maximum);
@@ -212,15 +202,14 @@ impl TilesetPlan {
             }
             levels.push(TilesetLevel { zoom, tiles });
         }
-        Ok(Self { max_zoom, levels })
+        Ok((Self { max_zoom, levels }, source_bounds, available_maximum))
     }
 
     pub fn child_mask_for(&self, parent: TileCoord) -> ChildMask {
-        let Some(child_level) = self
-            .levels
-            .iter()
-            .find(|level| level.zoom == parent.zoom + 1)
-        else {
+        let Some(child_zoom) = parent.zoom.checked_add(1) else {
+            return ChildMask::empty();
+        };
+        let Some(child_level) = self.levels.iter().find(|level| level.zoom == child_zoom) else {
             return ChildMask::empty();
         };
         let children = child_level.tiles.iter().copied().collect::<BTreeSet<_>>();
@@ -241,12 +230,18 @@ fn grid_bounds(grid: &dyn TileGrid) -> Result<crate::grid::Bounds, CtbError> {
         x: last_x,
         y: last_y,
     })?;
-    crate::grid::Bounds::new(
+    let computed = crate::grid::Bounds::new(
         lower.min_x.min(upper.min_x),
         lower.min_y.min(upper.min_y),
         lower.max_x.max(upper.max_x),
         lower.max_y.max(upper.max_y),
-    )
+    )?;
+    if grid.crs() == Crs::Epsg4326 {
+        return computed
+            .intersection(GlobalGeodeticGrid::WORLD_BOUNDS)
+            .ok_or(CtbError::RasterOutsideGrid);
+    }
+    Ok(computed)
 }
 
 /// Match the C++ TerrainTiler::createTile child mask computation: check
@@ -299,6 +294,16 @@ fn terrain_child_mask(
 /// C++ `Bounds::overlaps` semantics: strict `<` on all four comparisons.
 fn strict_overlaps(a: Bounds, b: Bounds) -> bool {
     a.min_x < b.max_x && b.min_x < a.max_x && a.min_y < b.max_y && b.min_y < a.max_y
+}
+
+fn order_pooled_tiles_row_major(tiles: &mut [TileCoord]) {
+    tiles.sort_by_key(|tile| {
+        (
+            std::cmp::Reverse(tile.zoom),
+            std::cmp::Reverse(tile.y),
+            tile.x,
+        )
+    });
 }
 
 fn prepare_terrain_directories(
@@ -357,26 +362,18 @@ pub fn write_heightmap_tileset_with_progress(
     options: HeightmapTilesetOptions,
     progress: Option<&(dyn Fn(TileWriteProgress) + Sync)>,
 ) -> Result<TilesetPlan, CtbError> {
+    TerrainSamplePlan::validate_grid_size(grid.tile_size())?;
     let metadata = source.metadata();
-    let plan = TilesetPlan::from_raster_with_zoom_range(
-        metadata,
-        grid,
-        options.start_zoom,
-        options.end_zoom,
-    )?;
-    let source_pixel_bounds = metadata.transform.bounds(metadata.width, metadata.height)?;
-    let source_bounds = transform_bounds(source_pixel_bounds, &metadata.crs, &grid.crs())?;
-    // C++ TerrainTiler::createTile gates child masks on maxZoomLevel(),
-    // which is the dataset's natural max zoom, independent of any
-    // user-specified zoom range.  Compute it the same way.
-    let max_zoom = grid.zoom_for_resolution(metadata.transform.pixel_width)?;
+    let (plan, source_bounds, max_zoom) =
+        TilesetPlan::plan_with_coverage(metadata, &grid, options.start_zoom, options.end_zoom)?;
     let output_directory = output_directory.as_ref();
-    let tiles = plan
+    let mut tiles = plan
         .levels
         .iter()
         .rev()
         .flat_map(|level| level.tiles.iter().copied())
         .collect::<Vec<_>>();
+    order_pooled_tiles_row_major(&mut tiles);
     prepare_terrain_directories(output_directory, &tiles)?;
     let total = tiles.len();
     let worker_count = options.worker_count.max(1).min(total.max(1));
@@ -580,37 +577,24 @@ pub fn write_heightmap_tileset_with_factory(
     options: HeightmapTilesetOptions,
     progress: Option<&(dyn Fn(TileWriteProgress) + Sync)>,
 ) -> Result<TilesetPlan, CtbError> {
+    TerrainSamplePlan::validate_grid_size(grid.tile_size())?;
     let metadata_source = source_factory()?;
     let source_metadata = metadata_source.metadata();
-    let plan = TilesetPlan::from_raster_with_tile_grid(
+    let (plan, source_bounds, max_zoom) = TilesetPlan::plan_with_coverage(
         source_metadata,
         grid,
         options.start_zoom,
         options.end_zoom,
     )?;
-    let source_pixel_bounds = source_metadata
-        .transform
-        .bounds(source_metadata.width, source_metadata.height)?;
-    let source_bounds = transform_bounds(source_pixel_bounds, &source_metadata.crs, &grid.crs())?;
-    // C++ TerrainTiler::createTile gates child masks on maxZoomLevel(),
-    // which is the dataset's natural max zoom from its resolution.  Match
-    // the same formula as TilesetPlan::from_raster_with_tile_grid.
-    let max_zoom = {
-        let grid_crs = grid.crs();
-        if source_metadata.crs == grid_crs {
-            grid.zoom_for_resolution(source_metadata.transform.pixel_width.abs())?
-        } else {
-            grid.zoom_for_resolution(source_bounds.width() / f64::from(source_metadata.width))?
-        }
-    };
     let large_raster = may_exceed_average_budget(source_metadata.width, source_metadata.height);
     let output_directory = output_directory.as_ref();
-    let tiles = plan
+    let mut tiles = plan
         .levels
         .iter()
         .rev()
         .flat_map(|level| level.tiles.iter().copied())
         .collect::<Vec<_>>();
+    order_pooled_tiles_row_major(&mut tiles);
     prepare_terrain_directories(output_directory, &tiles)?;
     let completed = AtomicUsize::new(0);
     let total = tiles.len();
@@ -1025,6 +1009,102 @@ mod tests {
     }
 
     #[test]
+    fn projected_rasters_use_the_same_coverage_and_child_masks_in_both_writers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory =
+            std::env::temp_dir().join(format!("ctb-rs-projected-{}", std::process::id()));
+        let grid = GlobalGeodeticGrid::new(65)?;
+        for (crs, x, y) in [
+            (Crs::Epsg3857, 12_000_000.0, 2_700_000.0),
+            (Crs::Epsg(4545), 498_000.0, 2_652_000.0),
+        ] {
+            let metadata = RasterMetadata {
+                width: 16,
+                height: 16,
+                crs,
+                transform: AffineTransform::north_up(x, y, 250.0, -250.0)?,
+                ..metadata()?
+            };
+            let full = TilesetPlan::from_raster(&metadata, grid)?;
+            assert_eq!(full.max_zoom, 11);
+            assert_eq!(
+                full,
+                TilesetPlan::from_raster_with_tile_grid(&metadata, &grid, None, None)?
+            );
+            let source = || FlatRaster {
+                metadata: metadata.clone(),
+                value: 123.0,
+            };
+            let options = HeightmapTilesetOptions {
+                start_zoom: Some(10),
+                end_zoom: Some(10),
+                ..HeightmapTilesetOptions::default()
+            };
+            let shared = directory.join("shared");
+            let factory = directory.join("factory");
+            let plan = write_heightmap_tileset_with_options(&source(), grid, &shared, options)?;
+            let other = write_heightmap_tileset_with_factory(
+                &|| Ok(Box::new(source())),
+                &grid,
+                &factory,
+                options,
+                None,
+            )?;
+            assert_eq!(plan, other);
+            assert_eq!(plan.levels, [full.levels[10].clone()]);
+            let mut has_elevation = false;
+            let mut has_children = false;
+            for &tile in &plan.levels[0].tiles {
+                let terrain = HeightmapTerrain::read_gzip(terrain_path(&shared, tile))?;
+                assert_eq!(
+                    terrain,
+                    HeightmapTerrain::read_gzip(terrain_path(&factory, tile))?
+                );
+                has_elevation |= terrain.heights.contains(&5615);
+                has_children |= terrain.children != ChildMask::empty();
+            }
+            assert!(has_elevation && has_children, "{crs:?}");
+        }
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn geodetic_grid_bounds_clamp_rounding_for_non_default_tile_size() -> Result<(), CtbError> {
+        let grid = GlobalGeodeticGrid::new(67)?;
+        let metadata = RasterMetadata {
+            width: 16,
+            height: 16,
+            crs: Crs::Epsg4326,
+            transform: AffineTransform::north_up(179.0, 1.0, 0.25, -0.25)?,
+            ..metadata()?
+        };
+        let plan = TilesetPlan::from_raster(&metadata, grid)?;
+        assert!(!plan.levels.is_empty());
+        assert_eq!(
+            plan,
+            TilesetPlan::from_raster_with_tile_grid(&metadata, &grid, None, None)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn projected_resolution_uses_full_width_before_clipping_to_grid() -> Result<(), CtbError> {
+        // A 10 km wide raster straddles the east edge of the geodetic grid.
+        // 500 m per pixel gives zoom 10, even when only half is in bounds.
+        let metadata = RasterMetadata {
+            crs: Crs::Epsg3857,
+            transform: AffineTransform::north_up(20_032_508.0, 10_000.0, 500.0, -500.0)?,
+            ..metadata()?
+        };
+        let grid = GlobalGeodeticGrid::new(65)?;
+        let plan = TilesetPlan::from_raster_with_tile_grid(&metadata, &grid, None, None)?;
+        assert_eq!(plan.max_zoom, 10);
+        assert_eq!(plan, TilesetPlan::from_raster(&metadata, grid)?);
+        Ok(())
+    }
+
+    #[test]
     fn plans_all_intersecting_tiles_through_maximum_zoom() -> Result<(), CtbError> {
         let plan = TilesetPlan::from_raster(&metadata()?, GlobalGeodeticGrid::new(65)?)?;
         assert_eq!(plan.max_zoom, 2);
@@ -1036,6 +1116,27 @@ mod tests {
             y: 1
         }));
         Ok(())
+    }
+
+    #[test]
+    fn maximum_zoom_has_no_representable_children() {
+        let plan = TilesetPlan {
+            max_zoom: 0,
+            levels: vec![TilesetLevel {
+                zoom: 0,
+                tiles: vec![TileCoord {
+                    zoom: 0,
+                    x: 0,
+                    y: 0,
+                }],
+            }],
+        };
+        let parent = TileCoord {
+            zoom: u8::MAX,
+            x: 0,
+            y: 0,
+        };
+        assert_eq!(plan.child_mask_for(parent), ChildMask::empty());
     }
 
     #[test]
@@ -1132,6 +1233,29 @@ mod tests {
     }
 
     #[test]
+    fn shared_scan_rejects_small_grids_before_creating_output() -> Result<(), CtbError> {
+        let directory =
+            std::env::temp_dir().join(format!("ctb-rs-small-grid-{}", std::process::id()));
+        let mut source = FlatRaster::world()?;
+        source.metadata.width = 4096;
+        source.metadata.height = 4096;
+        source.metadata.transform =
+            AffineTransform::north_up(-180.0, 90.0, 360.0 / 4096.0, -180.0 / 4096.0)?;
+        let result = write_heightmap_tileset_with_options(
+            &source,
+            GlobalGeodeticGrid::new(64)?,
+            &directory,
+            HeightmapTilesetOptions {
+                start_zoom: Some(0),
+                ..HeightmapTilesetOptions::default()
+            },
+        );
+        assert_eq!(result, Err(CtbError::InvalidTileSize(64)));
+        assert!(!directory.exists());
+        Ok(())
+    }
+
+    #[test]
     fn writes_ctb_paths_and_gzip_terrain_payloads() -> Result<(), Box<dyn std::error::Error>> {
         let directory = std::env::temp_dir().join(format!("ctb-rs-tileset-{}", std::process::id()));
         let source = FlatRaster::world()?;
@@ -1183,6 +1307,330 @@ mod tests {
         )?;
         assert_eq!(opens.load(Ordering::Relaxed), 3);
         fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn orders_pooled_tiles_top_to_bottom_row_major() {
+        let mut tiles = vec![
+            TileCoord {
+                zoom: 1,
+                x: 0,
+                y: 0,
+            },
+            TileCoord {
+                zoom: 1,
+                x: 0,
+                y: 1,
+            },
+            TileCoord {
+                zoom: 1,
+                x: 1,
+                y: 0,
+            },
+            TileCoord {
+                zoom: 1,
+                x: 1,
+                y: 1,
+            },
+            TileCoord {
+                zoom: 2,
+                x: 0,
+                y: 0,
+            },
+            TileCoord {
+                zoom: 2,
+                x: 0,
+                y: 1,
+            },
+            TileCoord {
+                zoom: 2,
+                x: 1,
+                y: 0,
+            },
+            TileCoord {
+                zoom: 2,
+                x: 1,
+                y: 1,
+            },
+        ];
+        order_pooled_tiles_row_major(&mut tiles);
+        assert_eq!(
+            tiles,
+            vec![
+                TileCoord {
+                    zoom: 2,
+                    x: 0,
+                    y: 1,
+                },
+                TileCoord {
+                    zoom: 2,
+                    x: 1,
+                    y: 1,
+                },
+                TileCoord {
+                    zoom: 2,
+                    x: 0,
+                    y: 0,
+                },
+                TileCoord {
+                    zoom: 2,
+                    x: 1,
+                    y: 0,
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 0,
+                    y: 1,
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 1,
+                    y: 1,
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 0,
+                    y: 0,
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 1,
+                    y: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn executes_pooled_tiles_row_major_while_preserving_plan_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory =
+            std::env::temp_dir().join(format!("ctb-rs-tileset-order-{}", std::process::id()));
+        let source = FlatRaster {
+            metadata: RasterMetadata {
+                width: 256,
+                height: 128,
+                band_count: 1,
+                crs: Crs::Epsg4326,
+                transform: AffineTransform::north_up(-170.0, 80.0, 340.0 / 256.0, -160.0 / 128.0)?,
+                no_data: None,
+                sample_type: RasterSampleType::Float64,
+            },
+            value: 42.0,
+        };
+        let visited = Mutex::new(Vec::new());
+        let plan = write_heightmap_tileset_with_progress(
+            &source,
+            GlobalGeodeticGrid::new(65)?,
+            &directory,
+            HeightmapTilesetOptions {
+                start_zoom: Some(1),
+                end_zoom: Some(1),
+                worker_count: 1,
+                ..HeightmapTilesetOptions::default()
+            },
+            Some(&|progress| {
+                visited
+                    .lock()
+                    .expect("test visited mutex is not poisoned")
+                    .push(progress.tile);
+            }),
+        )?;
+        // Public TilesetPlan preserves column-major (x outer, y inner) ordering.
+        assert_eq!(
+            plan.levels[0].tiles,
+            vec![
+                TileCoord {
+                    zoom: 1,
+                    x: 0,
+                    y: 0
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 0,
+                    y: 1
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 1,
+                    y: 0
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 1,
+                    y: 1
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 2,
+                    y: 0
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 2,
+                    y: 1
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 3,
+                    y: 0
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 3,
+                    y: 1
+                },
+            ]
+        );
+        // Internal execution processes top-to-bottom row-major (y desc, x asc).
+        let visited = visited
+            .into_inner()
+            .expect("test visited mutex is not poisoned");
+        assert_eq!(
+            visited,
+            vec![
+                TileCoord {
+                    zoom: 1,
+                    x: 0,
+                    y: 1
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 1,
+                    y: 1
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 2,
+                    y: 1
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 3,
+                    y: 1
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 0,
+                    y: 0
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 1,
+                    y: 0
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 2,
+                    y: 0
+                },
+                TileCoord {
+                    zoom: 1,
+                    x: 3,
+                    y: 0
+                },
+            ]
+        );
+        fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn row_major_execution_reuses_strip_cache_across_columns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::VecDeque;
+
+        struct StripLruRaster {
+            metadata: RasterMetadata,
+            capacity_rows: usize,
+            lru: Arc<Mutex<VecDeque<u32>>>,
+            misses: Arc<AtomicUsize>,
+        }
+
+        impl RasterSource for StripLruRaster {
+            fn metadata(&self) -> &RasterMetadata {
+                &self.metadata
+            }
+
+            fn overview_count(&self) -> u16 {
+                0
+            }
+
+            fn read_window(&self, request: WindowRequest) -> Result<RasterWindow, CtbError> {
+                let mut lru = self.lru.lock().expect("test lru mutex is not poisoned");
+                for row in request.y..request.y + request.height {
+                    if let Some(pos) = lru.iter().position(|&cached| cached == row) {
+                        lru.remove(pos);
+                        lru.push_front(row);
+                    } else {
+                        self.misses.fetch_add(1, Ordering::Relaxed);
+                        lru.push_front(row);
+                        while lru.len() > self.capacity_rows {
+                            lru.pop_back();
+                        }
+                    }
+                }
+                let count = usize::try_from(request.width)
+                    .map_err(|_| CtbError::InvalidRasterWindow)?
+                    .checked_mul(
+                        usize::try_from(request.height)
+                            .map_err(|_| CtbError::InvalidRasterWindow)?,
+                    )
+                    .ok_or(CtbError::InvalidRasterWindow)?;
+                Ok(RasterWindow {
+                    request,
+                    samples: vec![10.0; count].into(),
+                })
+            }
+        }
+
+        let directory =
+            std::env::temp_dir().join(format!("ctb-rs-tileset-strip-cache-{}", std::process::id()));
+        let metadata = RasterMetadata {
+            width: 320,
+            height: 160,
+            band_count: 1,
+            crs: Crs::Epsg4326,
+            transform: AffineTransform::north_up(-180.0, 90.0, 360.0 / 320.0, -180.0 / 160.0)?,
+            no_data: None,
+            sample_type: RasterSampleType::Float64,
+        };
+        let lru = Arc::new(Mutex::new(VecDeque::new()));
+        let misses = Arc::new(AtomicUsize::new(0));
+        // Cache holds 64 of the 160 rows (~1.5 zoom-2 tile rows, far less than a full column).
+        let factory_meta = metadata.clone();
+        let factory_lru = Arc::clone(&lru);
+        let factory_misses = Arc::clone(&misses);
+        let factory = move || {
+            Ok(Box::new(StripLruRaster {
+                metadata: factory_meta.clone(),
+                capacity_rows: 64,
+                lru: Arc::clone(&factory_lru),
+                misses: Arc::clone(&factory_misses),
+            }) as Box<dyn RasterSource>)
+        };
+        let grid = GlobalGeodeticGrid::new(65)?;
+        write_heightmap_tileset_with_factory(
+            &factory,
+            &grid,
+            &directory,
+            HeightmapTilesetOptions {
+                start_zoom: Some(2),
+                end_zoom: Some(2),
+                worker_count: 1,
+                ..HeightmapTilesetOptions::default()
+            },
+            None,
+        )?;
+        fs::remove_dir_all(directory)?;
+        // With 8 columns x 4 rows at zoom 2, column-major would miss ~160 * 8 = 1,280 rows;
+        // row-major touches each of the 160 rows once (plus at most a few overlap rows).
+        let total_misses = misses.load(Ordering::Relaxed);
+        assert!(
+            total_misses <= 200,
+            "expected row-major execution to decode ~160 rows once, got {total_misses} misses"
+        );
         Ok(())
     }
 }

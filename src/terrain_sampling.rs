@@ -68,13 +68,21 @@ pub struct TerrainSamplePlan {
 }
 
 impl TerrainSamplePlan {
+    pub(crate) fn validate_grid_size(size: u32) -> Result<(), CtbError> {
+        if size < HEIGHTMAP_TILE_SIZE as u32 {
+            return Err(CtbError::InvalidTileSize(size));
+        }
+        Ok(())
+    }
+
     pub fn new(grid: GlobalGeodeticGrid, coord: TileCoord) -> Result<Self, CtbError> {
         Self::from_grid(&grid, coord)
     }
 
     pub fn from_grid(grid: &dyn TileGrid, coord: TileCoord) -> Result<Self, CtbError> {
-        let bounds = grid.tile_bounds(coord)?;
         let grid_tile_size = grid.tile_size();
+        Self::validate_grid_size(grid_tile_size)?;
+        let bounds = grid.tile_bounds(coord)?;
         let warp_block_width = grid_tile_size.min(VRT_BLOCK_MAX_WIDTH);
         let warp_block_height = grid_tile_size.min(VRT_BLOCK_MAX_HEIGHT);
         let cells_per_edge = f64::from(grid_tile_size - 1);
@@ -2435,6 +2443,25 @@ mod tests {
     }
 
     #[test]
+    fn terrain_plan_rejects_grids_smaller_than_the_heightmap() -> Result<(), CtbError> {
+        let tile = TileCoord {
+            zoom: 0,
+            x: 0,
+            y: 0,
+        };
+        assert_eq!(
+            TerrainSamplePlan::new(GlobalGeodeticGrid::new(64)?, tile),
+            Err(CtbError::InvalidTileSize(64))
+        );
+        let grid = crate::grid::GlobalMercatorGrid::new(32)?;
+        assert_eq!(
+            TerrainSamplePlan::from_grid(&grid, tile),
+            Err(CtbError::InvalidTileSize(32))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn heightmap_size_is_always_65_regardless_of_grid_tile_size() -> Result<(), CtbError> {
         let geodetic = GlobalGeodeticGrid::new(65)?;
         let plan_geo = TerrainSamplePlan::new(
@@ -3052,7 +3079,7 @@ mod tests {
             sample_type: RasterSampleType::Float32,
         };
         let grid = GlobalGeodeticGrid::new(65)?;
-        let plans = vec![
+        let plans = [
             TerrainSamplePlan::new(
                 grid,
                 TileCoord {

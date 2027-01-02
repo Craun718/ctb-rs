@@ -247,3 +247,317 @@ Before allocating output, reject zero-sized or out-of-bounds windows with the ex
 ### 11.2 Integration of window offsets and NoData (#8, #9)
 
 Preserve request-relative destination coordinates from #8 and the declared background from #9. Verify a nonzero X/Y window containing both a valid sample and uncovered NoData, as well as a fully uncovered nonzero window. Keep source precedence, bounds checking, and cache regression coverage unchanged.
+
+## 12. VRT composition and terrain tile generation fixes
+
+### 12.1 Scope and design
+
+1. **VRT XML & transform validation (`src/vrt.rs`)**: Remove global `trim_text(true)` and decode `Event::GeneralRef` (character references and named XML entities) and `Event::CData` inside `parse_text` before calling `trim()`, preserving internal whitespace around entity references. Reject rotated or sheared VRT `GeoTransform` values (`gt[2] != 0.0 || gt[4] != 0.0`) with `CtbError::UnsupportedRaster`.
+2. **Unified projected coverage planning (`src/tileset.rs`, `src/terrain_sampling.rs`)**: Extract `TilesetPlan::plan_with_coverage` so `from_raster`, `from_raster_with_tile_grid`, `write_heightmap_tileset_with_progress`, and `write_heightmap_tileset_with_factory` share the same transformed extent, unclipped resolution calculation, and natural maximum zoom for child masks. Guard `child_mask_for` against `u8` overflow with `checked_add(1)`. Validate `grid.tile_size() >= HEIGHTMAP_TILE_SIZE` in `TerrainSamplePlan::validate_grid_size` before planning or creating output directories.
+3. **Heightmap payload validation (`src/terrain.rs`, `src/error.rs`)**: Validate both height count (`4,225`) and water mask length in `validated_payload_size` before quantization, encoding, or creating output files.
+4. **CLI overview, docs, and Clippy cleanup (`src/main.rs`, `README*.md`, `src/geotiff.rs`, `src/sampling.rs`, `src/bin/ctb-tile.rs`)**: Replace the placeholder `ctb-rs` entry point with a tool overview (`-h`/`--help`, `-V`/`--version`). Document profile default grid sizes and CLI limitations in English and Chinese, noting Rust 1.88+ for `slice::as_chunks` / `as_chunks_mut`.
+
+### 12.2 Verification
+
+- All 157 tests pass (`cargo test --locked --all-targets`), `cargo fmt --all -- --check` and Clippy with warnings denied pass.
+- Copernicus DEM output matches `ecced80` across all 11,391 terrain payloads (zooms 0–14) and `layer.json`.
+- Gap reproduction from #9 returns `100, 100, -9999, -9999, 200, 200` for both VRT and GeoTIFF outputs.
+
+## 13. C++ vs Rust performance parity re-verification
+
+### 13.1 Goal and scope
+
+Re-verify roadmap item 3 ("Match the C++ implementation's performance") after
+the recent dependency upgrades (P73) and multi-zoom shared single-pass scan
+optimization (P74), without changing production code or configuration.
+
+Compare `ctb-rs` Release `ctb-tile` against the reference C++ CTB 0.4.1
+(`ahuarte47/cesium-terrain-builder` commit `d9c29b2e3f9fb9d9d639a1bdd81cc3f42685fa1f`)
+built from source in Release mode, using both:
+1. Recent GitHub Actions `ctb-benchmark` CI runs on the 747 MB Himalayan DEM
+   (`-q -c 4 -s 14 -e 1`).
+2. Local head-to-head benchmarks on the same machine across representative
+   real DEMs in the repository:
+   - `tests/Copernicus_DSM_COG_10_N22_00_E108_00_DEM.tif` (WGS84 COG, 49 MB)
+   - `demo/himalaya_dem.tif` (WGS84, 18,000 × 14,400, 1.0 GB)
+   - `demo/guangxi_8_cities.tif` (EPSG:32648 UTM 48N reprojected, 41,603 × 26,858, 760 MB)
+
+### 13.2 Verification criteria
+
+For each local dataset, record wall-clock elapsed time, user/sys CPU time, peak
+RSS, worker count, tile count, and verify that C++ and Rust produce identical
+`.terrain` tile sets and decompressed heightmap payloads (pass `--no-layerjson`
+for Rust during timing only if needed for strict apples-to-apples comparison,
+or measure default behavior and note `layer.json`). Record both CI and local
+results in Section 13.3 to decide whether roadmap item 3 is satisfied.
+
+### 13.3 Verification
+
+#### GitHub Actions CI (`ctb-benchmark.yml`)
+
+Runner: `ubuntu-24.04`, 4 workers, 747 MB Himalayan DEM, `-q -c 4 -s 14 -e 1`,
+158,728 `.terrain` tiles (C++ CTB 0.4.1 `d9c29b2` Release vs Rust Release):
+
+| Run / Commit | C++ elapsed | C++ maxRSS | Rust elapsed | Rust maxRSS | Rust vs C++ |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `41497723029` (`f1c6101`, P49 baseline) | 58.22 s | 3,851,748 KiB | 66.68 s | 6,519,988 KiB | 0.87× (slower) |
+| `45805401914` (`1194950`, pre-P74) | 46.47 s | 3,840,020 KiB | 37.17 s | 914,508 KiB | 1.25× faster |
+| `52211522847` (`3eeb96f`, P74) | 43.67 s | 3,823,048 KiB | 33.47 s | 1,075,056 KiB | 1.30× faster |
+| `52212349864` (`8721c3d`) | 60.16 s | 3,785,588 KiB | 48.20 s | 1,062,180 KiB | 1.25× faster |
+| `52213609283` (`ecced80`, current `main`) | 59.75 s | 3,827,420 KiB | 46.79 s | 1,141,432 KiB | 1.28× faster |
+
+#### Local head-to-head benchmarks
+
+Environment: 32-core Linux, GCC 16.2.1, CMake 4.5.2, system GDAL 3.13.4
+(C++ CTB `d9c29b2` built with upstream `776b603` GDAL 3.13 overview shim),
+Rust `ecced80` Release (`ctb-tile` default options including `layer.json`):
+
+| Dataset | Params / Tiles | Workers | C++ elapsed (user / sys / maxRSS) | Rust elapsed (user / sys / maxRSS) | Rust vs C++ | Paths / Payload diffs (vs GDAL 3.13.4) |
+| --- | --- | ---: | --- | --- | --- | --- |
+| `tests/Copernicus_DSM_COG_10_N22_00_E108_00_DEM.tif` (3600×3600 Float32 DEFLATE COG, WGS84) | `-s 14 -e 0` (11,391) | 4 | 1.90 s (4.79s / 0.70s / 543,532 KiB) | 1.06 s (2.89s / 0.37s / 214,168 KiB) | 1.79× faster | match / 11 |
+| `tests/Copernicus_DSM_COG_10_N22_00_E108_00_DEM.tif` | `-s 14 -e 0` (11,391) | 32 | 1.29 s (6.76s / 1.29s / 662,460 KiB) | 0.53 s (5.14s / 0.99s / 281,720 KiB) | 2.44× faster | match / 11 |
+| `demo/himalaya_dem.tif` (18000×14400 Float32 tiled, WGS84) | `-s 14 -e 1` (222,671) | 4 | 53.84 s (129.79s / 45.17s / 5,686,256 KiB) | 29.59 s (86.58s / 8.98s / 1,038,380 KiB) | 1.82× faster | match / N/A |
+| `demo/himalaya_dem.tif` | `-s 14 -e 1` (222,671) | 32 | 17.81 s (172.61s / 48.37s / 6,857,320 KiB) | 11.32 s (137.06s / 20.27s / 1,752,916 KiB) | 1.57× faster | match / 196 |
+| `demo/guangxi_8_cities.tif` (41603×26858 Int16 LZW 1-row strips, EPSG:32648) | `-s 12 -e 0` (11,589) | 4 | 222.86 s (840.72s / 39.27s / 8,621,388 KiB) | 74.10 s (1515.44s / 66.11s / 896,924 KiB)* | 3.01× faster* | match / N/A |
+| `demo/guangxi_8_cities.tif` | `-s 12 -e 0` (11,589) | 32 | 52.70 s (1302.09s / 66.51s / 16,000,036 KiB) | 63.08 s (1535.19s / 61.17s / 1,144,632 KiB) | 0.84× (slower by ~20%) | match / 2,244 |
+
+Notes:
+- `*` On `demo/guangxi_8_cities.tif` with `-c 4`, Rust's `user` time (1,515.44 s
+  over 74.10 s wall time, ~20.5 active cores) reflects `tiff-reader`'s global
+  `rayon` pool decoding strips across all host cores regardless of `-c`. The
+  32-worker run gives an apples-to-apples full-machine comparison: Rust is
+  ~20% slower on this 1-row LZW strip reprojected raster (63.08 s vs 52.70 s)
+  while using 14× less peak memory (1.09 GiB vs 15.26 GiB).
+- On standard tiled WGS84 DEMs (`Copernicus` COG, `himalaya_dem.tif`, and CI
+  747 MB Himalayan DEM), Rust already exceeds C++ CTB performance by
+  1.25×–2.44× while using 2.35×–5.48× less peak memory and staying within the
+  configured `-c` worker count.
+- Local payload differences were measured against system GDAL 3.13.4 rather
+  than the fixed GDAL 3.11.4 oracle recorded in `Cpp_diff.md`.
+
+## 14. Performance profiling for single-row LZW strip reprojected DEM
+
+### 14.1 Problem statement
+
+In Section 13.3, `ctb-rs` outperformed C++ CTB 0.4.1 on tiled WGS84 DEMs
+(1.25×–2.44× faster), but on `demo/guangxi_8_cities.tif` (41,603 × 26,858,
+Int16, LZW, `41603 × 1` single-row strips, `NoData=0`, EPSG:32648 UTM 48N
+reprojected to EPSG:4326) at 32 workers (`-s 12 -e 0`, 11,589 tiles):
+
+- C++ CTB: 52.70 s wall, 1,302.09 s user, 66.51 s sys, 15.26 GiB maxRSS
+- Rust `ctb-rs`: 63.08 s wall, 1,535.19 s user, 61.17 s sys, 1.09 GiB maxRSS
+
+Additionally, at `-c 4`, Rust consumed 1,515.44 s user CPU in 74.10 s wall
+time (~20.5 active cores), indicating `rayon` thread oversubscription beyond
+`-c` during strip decoding.
+
+### 14.2 Profiling scope and method
+
+Without modifying production code or Cargo configuration:
+1. Measure per-zoom wall time, CPU time, and maxRSS on `demo/guangxi_8_cities.tif`
+   from zoom 12 down to zoom 0 (identifying where wall time is spent: high-zoom
+   pooled path vs low-zoom shared single-pass scan, and tile routing split).
+2. Measure scaling across `-c` worker counts and `RAYON_NUM_THREADS` to isolate
+   thread oversubscription, contention, and decode parallelism.
+3. Inspect CPU hotspots (via `perf` / `samply` or symbol-level sampling) and
+   source-code read/cache/reprojection paths (`src/tileset.rs`,
+   `src/terrain_sampling.rs`, `src/raster_geotiff.rs`, `src/cache.rs`,
+   `src/geotiff.rs`) to quantify time spent in LZW strip decoding, cache misses/
+   redundant strip re-decoding, `proj4rs` coordinate transforms, and pixel
+   accumulation.
+4. Record quantitative findings and ranked candidate optimization directions
+   without altering production code until approved.
+
+### 14.3 Profiling results
+
+Input: `demo/guangxi_8_cities.tif` (`41,603 × 26,858`, Int16, LZW, `41,603 × 1`
+single-row strips, 83,206 B uncompressed/strip, 2.235 GB uncompressed,
+0.742 GiB / 760 MB on disk, EPSG:32648). Binary: `ctb-rs` `ecced80` Release.
+
+#### Per-zoom breakdown (`-c 32`, default Rayon)
+
+| Zoom range | Path | Tiles | Wall | User CPU | Sys CPU | Eff. cores | Max RSS | `rchar` | Read amp. (`rchar / 0.742 GiB`) | `syscr` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `z12..z12` | Pooled | 8,614 | 33.81 s | 835.70 s | 36.69 s | 25.8 | 686,516 KiB | 86.12 GiB | 116.0× | 3,117,205 |
+| `z11..z11` | Pooled | 2,183 | 16.33 s | 427.57 s | 14.09 s | 27.0 | 761,816 KiB | 43.43 GiB | 58.5× | 1,573,448 |
+| `z10..z10` | Pooled | 570 | 8.18 s | 216.49 s | 6.94 s | 27.3 | 995,048 KiB | 21.84 GiB | 29.4× | 789,599 |
+| `z9..z9` | Mixed | 150 | 2.17 s | 21.88 s | 1.76 s | 10.9 | 1,114,568 KiB | 2.02 GiB | 2.7× | 75,706 |
+| `z8..z8` | Shared scan | 40 | 1.86 s | 8.40 s | 0.79 s | 4.9 | 654,200 KiB | 0.76 GiB | 1.0× | 29,257 |
+| `z8..z0` | Shared scan | 72 | 3.77 s | 22.97 s | 0.86 s | 6.3 | 653,564 KiB | 0.76 GiB | 1.0× | 29,280 |
+| `z9..z0` | Mixed + Shared | 222 | 6.19 s | 39.52 s | 2.02 s | 6.7 | 1,195,196 KiB | 2.10 GiB | 2.8× | 83,189 |
+
+Note: `z12 + z11 + z10` (pooled path) account for **~95% of wall time**
+(58.32 s vs 63.08 s total in Section 13.3) and **~97% of total CPU time**
+(1,479.8 s vs 1,535.2 s user CPU), reading **~151.4 GiB** (~204× the file
+size) across **5.48M** read syscalls. By contrast, `z8..z0` via P74 shared
+single-pass scan reads the file **1.0×** (`0.76 GiB`, 29,280 syscalls) in
+3.77 s wall time (8.40 s user CPU for a single full-raster decode at `z8`).
+
+#### Thread & `RAYON_NUM_THREADS` scaling
+
+| Range | `-c` | `RAYON_NUM_THREADS` | Wall | User CPU | Sys CPU | Eff. cores | Max RSS | `rchar` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `z10..z10` | 4 | 1 | 123.54 s | 125.22 s | 3.03 s | 1.0 | 570,136 KiB | 21.94 GiB |
+| `z10..z10` | 16 | 1 | 123.58 s | 125.03 s | 3.51 s | 1.0 | 619,104 KiB | 21.94 GiB |
+| `z10..z10` | 4 | 4 | 34.57 s | 134.36 s | 3.89 s | 4.0 | 630,564 KiB | 21.93 GiB |
+| `z10..z10` | 4 | 32 | 9.08 s | 214.43 s | 8.28 s | 24.5 | 735,544 KiB | 21.94 GiB |
+| `z10..z10` | 32 | 32 | 8.18 s | 216.49 s | 6.94 s | 27.3 | 995,048 KiB | 21.84 GiB |
+| `z9..z0` | 4 | 4 | 15.68 s | 31.72 s | 1.07 s | 2.1 | 798,040 KiB | 2.05 GiB |
+| `z9..z0` | 32 | 32 | 6.19 s | 39.52 s | 2.02 s | 6.7 | 1,195,196 KiB | 2.10 GiB |
+
+### 14.4 Root-cause analysis
+
+1. **Primary bottleneck (~95% wall time, ~97% CPU): column-major tile order
+   thrashes the 512 MiB decoded block cache on single-row strip GeoTIFFs.**
+   - `TilesetPlan::from_raster_with_tile_grid` (`src/tileset.rs`) generates
+     tiles in column-major order (`for x { for y { ... } }`), and
+     `pooled_tiles` executes in that exact order.
+   - `GeoTiffRasterSource` configures a 512 MiB shared decoded block cache
+     (`GEOTIFF_DECODED_BLOCK_CACHE_BYTES` in `src/geotiff.rs`), which holds
+     ~6,452 of the 26,858 single-row strips (24% of the raster height).
+   - Each column sweeps all 26,858 rows (2.235 GB), evicting earlier strips
+     before the next column starts. Consequently, every pooled zoom re-reads
+     and LZW-decodes the entire raster once per tile column:
+     - `z10` (~29 columns): 29.4× read amplification
+     - `z11` (~58 columns): 58.5× read amplification
+     - `z12` (~116 columns): 116.0× read amplification
+   - C++ CTB avoided repeated re-decoding on this dataset at 32 workers only
+     by growing its process RSS to **15.26 GiB** (14× Rust's 1.09 GiB).
+2. **Secondary bottleneck (+71% CPU inflation at 32 threads & `-c`
+   oversubscription): global Rayon decoding inside `tiff-reader`.**
+   - With `RAYON_NUM_THREADS=1`, both `-c 4` and `-c 16` serialize onto 1.0
+     effective core (`123.5 s` wall), proving strip decoding inside
+     `tiff-reader` runs on Rayon's global thread pool rather than the caller
+     worker thread.
+   - Without `RAYON_NUM_THREADS`, `-c 4` still expands to ~24.5–32 cores inside
+     `tiff-reader`, explaining Section 13.3's `-c 4` user-CPU anomaly.
+   - At `RAYON_NUM_THREADS=32`, total `z10` user CPU rises from 125.2 s to
+     216.5 s (+71%) due to nested 32-worker × 32-Rayon contention and cache
+     thrashing.
+3. **Minor overhead (significant only after fixing #1):**
+   - `z9` straddles the `64 MiB / 8` pooled/shared threshold, causing 2.7×
+     reads (`2.02 GiB`).
+   - Pre-planning (`plan_average_tile` loop in `src/tileset.rs`) runs
+     single-threaded across all 11,589 tiles, calling `proj4rs` 84 times per
+     tile for UTM reprojection; `on_complete` gzip writes during shared scan
+     also run on the coordinator thread.
+
+### 14.5 Ranked candidate optimizations (for approval before code changes)
+
+1. **Row-major execution order for `pooled_tiles` (`src/tileset.rs`) — P0,
+   bit-identical output, minimal change.**
+   - Keep `TilesetPlan.levels` public ordering unchanged, and sort internal
+     `pooled_tiles` by `(Reverse(zoom), Reverse(y), x)` (top-to-bottom row
+     order matching raster row indices) or `(Reverse(zoom), y, x)`.
+   - On `guangxi_8_cities.tif`, one tile row spans ~380 strips (31 MiB) at
+     `z12`, ~760 strips (63 MiB) at `z11`, and ~1,520 strips (126 MiB) at
+     `z10` — all fitting comfortably inside the existing 512 MiB cache so all
+     ~29–116 tiles in a row share cached strips, cutting read amplification
+     from ~204× to ~3× (~1× per pooled zoom) with zero extra memory.
+2. **Lower shared-scan routing threshold for wide-strip rasters — P1,
+   bit-identical output.**
+   - Optionally route borderline strip zooms (e.g. `z9`) or full-width strip
+     rasters through P74's shared scan so multiple zooms share a single 1×
+     pass instead of 1× per zoom.
+3. **Align decode concurrency with `-c` / reduce nested Rayon contention — P2.**
+   - Investigate whether `geotiff-reader`/`tiff-reader` exposes per-read or
+     thread-pool controls to avoid 32×32 nested oversubscription and honor
+     `-c` worker limits.
+4. **Parallelize `plan_average_tile` pre-planning and shared-scan gzip
+   writes — P3.**
+   - Once P0 cuts `z10..z12` from ~58 s down toward single-digit seconds,
+     parallelizing `plan_average_tile` and tile finalization removes the
+     remaining serial bottleneck on reprojected DEMs.
+
+## 15. Row-major execution order for pooled heightmap tiles
+
+### 15.1 Scope and invariants
+
+Eliminate the ~204× cache-thrashing read amplification identified in Section
+14.4 on strip-organized GeoTIFFs by changing only the internal tile execution
+order of pooled heightmap tiles in `src/tileset.rs`:
+
+1. **Public `TilesetPlan` unchanged:** `TilesetPlan::from_raster*` and the
+   returned `TilesetPlan.levels` retain their exact existing tile lists and
+   ordering; `layer.json` output is unchanged.
+2. **Bit-for-bit identical output:** Every `.terrain` tile's heightmap samples,
+   child mask, atomic write path, and `--resume` skip behavior remain
+   identical.
+3. **Top-to-bottom row-major order:** Order the internal execution tile queue
+   by `(Reverse(zoom), Reverse(y), x)`. Because TMS `y` increases south-to-north
+   while north-up GeoTIFF row indices increase north-to-south, descending `y`
+   walks raster strips strictly top-to-bottom, and ascending `x` tends to keep
+   workers within the same narrow horizontal strip band (without inter-row
+   synchronization). On the CLI GeoTIFF path using a shared reader, this is
+   expected to improve hit rates in the shared 512 MiB decoded block cache;
+   VRT inputs and per-worker `open` factories maintain independent caches.
+4. **Small-raster and shared-scan contracts preserved:** Small-raster factory
+   open counts (`1 + worker_count`) and P74 shared-scan batching (`(zoom,
+   y_min, x_min)`) remain unchanged. No new dependencies and no `unwrap()`.
+
+### 15.2 Interface and implementation design
+
+- Add a private helper `order_pooled_tiles_row_major(tiles: &mut [TileCoord])`
+  in `src/tileset.rs` sorting by `(Reverse(tile.zoom), Reverse(tile.y), tile.x)`.
+- Apply it to the internal `tiles` execution vector in both
+  `write_heightmap_tileset_with_progress` and
+  `write_heightmap_tileset_with_factory` (without mutating `plan.levels`).
+
+### 15.3 Test and verification strategy
+
+1. Unit tests in `src/tileset.rs`:
+   - Verify `order_pooled_tiles_row_major` sorts by `zoom` descending, `y`
+     descending, and `x` ascending.
+   - Verify `write_heightmap_tileset_with_progress` (`worker_count = 1`)
+     delivers `TileWriteProgress` in row-major top-to-bottom order while the
+     returned `TilesetPlan` preserves its existing column-major ordering.
+   - Verify on a cached strip-like `RasterSource` (where cache holds one tile
+     row of blocks but not a full column) that `write_heightmap_tileset_with_factory`
+     avoids per-column re-reads.
+2. Full test & format gate: `cargo fmt --all -- --check` and `cargo test`.
+3. Regression & benchmark verification:
+   - Compare decompressed `.terrain` payloads byte-for-byte and `layer.json`
+     against the pre-change `ecced80` Release binary on `demo/guangxi_8_cities.tif`
+     (`-s 12 -e 0`, 11,589 tiles).
+   - Measure before/after wall time, user/sys CPU, maxRSS, `rchar`, and `syscr`
+     on `demo/guangxi_8_cities.tif` (`-s 12 -e 0`, `-c 4` and `-c 32`, plus
+     per-zoom breakdown), and check for zero regression on `demo/himalaya_dem.tif`
+     (`-s 14 -e 1`, `-c 32`) and `tests/Copernicus_DSM_COG_10_N22_00_E108_00_DEM.tif`
+     (`-s 14 -e 0`, `-c 32`).
+
+### 15.4 Verification
+
+`cargo fmt --all -- --check` and all 141 tests passed (`115` lib including 3
+new row-major ordering & strip-cache unit tests, `1` `ctb-info`, `9`
+`ctb-tile`, `16` CLI).
+
+#### Byte-for-byte equivalence & head-to-head benchmark (`demo/guangxi_8_cities.tif`, `-s 12 -e 0`, 11,589 tiles)
+
+| Build / Mode | Wall | User CPU | Sys CPU | Max RSS | `rchar` | `syscr` | Payload diffs / `layer.json` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Baseline `ecced80` (`-c 32`) | 78.33 s (P75: 63.08 s) | 1,549.14 s | 65.54 s | 1,157,820 KiB | 153.60 GiB | 5,565,508 | baseline |
+| P0 Row-major (`-c 32`) | **29.95 s** (2.62× faster) | **123.69 s** (-92%) | 35.14 s | 1,334,032 KiB | **3.85 GiB** (-97.5%) | **139,128** (-97.5%) | **0 / identical** |
+| P0 Row-major (`-c 4`, default Rayon) | 34.66 s (vs C++ 222.86 s) | 112.58 s | 34.88 s | 894,012 KiB | 3.83 GiB | 138,564 | — |
+| P0 Row-major (`-c 4`, `RAYON_NUM_THREADS=4`) | **29.41 s** | **72.43 s** | **8.31 s** | 846,976 KiB | 3.75 GiB | 135,494 | — |
+| Reference C++ CTB 0.4.1 (`-c 32`, Section 13.3) | 52.70 s | 1,302.09 s | 66.51 s | 16,000,036 KiB | — | — | — |
+
+Per-zoom read amplification on `demo/guangxi_8_cities.tif` (`-c 32`, file size 0.742 GiB):
+- `z12` (8,614 tiles): `rchar` `86.12 GiB (116.0×)` → **`0.77 GiB (1.04×)`**; wall `33.81 s` → **`10.01 s`**; user `835.70 s` → **`38.73 s`**
+- `z11` (2,183 tiles): `rchar` `43.43 GiB (58.5×)` → **`0.76 GiB (1.02×)`**; wall `16.33 s` → **`6.11 s`**; user `427.57 s` → **`24.60 s`**
+- `z10` (570 tiles): `rchar` `21.84 GiB (29.4×)` → **`0.74 GiB (1.00×)`**; wall `8.18 s` → **`3.31 s`**; user `216.49 s` → **`18.14 s`**
+
+#### Regression check on tiled WGS84 DEMs
+
+| Dataset & args | Baseline wall (maxRSS) | P0 Row-major wall (maxRSS) | C++ CTB (Section 13.3) |
+| --- | ---: | ---: | ---: |
+| `Copernicus` `-s 14 -e 0 -c 4` (11,391 tiles) | 1.05 s (221,400 KiB) | **1.05 s** (191,900 KiB) | 1.90 s (543,532 KiB) |
+| `Copernicus` `-s 14 -e 0 -c 32` (11,391 tiles) | 0.49 s (320,764 KiB) | **0.45 s** (319,524 KiB) | 1.29 s (662,460 KiB) |
+| `himalaya_dem.tif` `-s 14 -e 1 -c 4` (222,671 tiles) | 29.15 s (1,141,608 KiB) | **28.47 s** (1,088,580 KiB) | 53.84 s (5,686,256 KiB) |
+| `himalaya_dem.tif` `-s 14 -e 1 -c 32` (222,671 tiles) | 10.17 s (1,751,396 KiB) | **9.01 s** (1,736,148 KiB) | 17.81 s (6,857,320 KiB) |
+
+Note: On `demo/guangxi_8_cities.tif`, `-c 4` with `RAYON_NUM_THREADS=4`
+(29.41 s, 8.31 s sys) slightly beats `-c 32` (29.95 s, 35.14 s sys), confirming
+Section 14.4's secondary finding that nested 32-worker × 32-Rayon lock/spin
+contention remains available for future P2/P3 tuning if needed. Across all
+tested CI and local datasets, `ctb-rs` now outperforms C++ CTB 0.4.1 by
+**1.25×–7.58×** (or **1.25×–6.43×** with default Rayon) with **2.07×–12× lower peak RSS**.

@@ -44,8 +44,7 @@ fn temporary_directory(label: &str) -> Result<PathBuf, Box<dyn std::error::Error
 
 fn write_geotiff_bytes(
     path: &Path,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
     data_type: TestRasterDataType,
     samples: &[f64],
     epsg: u32,
@@ -100,8 +99,7 @@ fn write_float64_geotiff(
 ) -> Result<(), Box<dyn std::error::Error>> {
     write_geotiff_bytes(
         path,
-        width,
-        height,
+        (width, height),
         TestRasterDataType::Float64,
         samples,
         epsg,
@@ -117,8 +115,7 @@ fn write_float32_nodata_geotiff(
 ) -> Result<(), Box<dyn std::error::Error>> {
     write_geotiff_bytes(
         path,
-        65,
-        65,
+        (65, 65),
         TestRasterDataType::Float32,
         samples,
         4326,
@@ -153,8 +150,7 @@ fn write_small_geotiff(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 fn write_u8_geotiff(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     write_geotiff_bytes(
         path,
-        2,
-        2,
+        (2, 2),
         TestRasterDataType::Unsigned8,
         &[10.0, 20.0, 30.0, 40.0],
         4326,
@@ -310,8 +306,43 @@ fn ctb_tile_writes_root_terrain_from_epsg_4545() -> Result<(), Box<dyn std::erro
 }
 
 #[test]
+fn ctb_rs_prints_the_tool_overview_without_forwarding_arguments()
+-> Result<(), Box<dyn std::error::Error>> {
+    let binary = env!("CARGO_BIN_EXE_ctb-rs");
+    let overview = Command::new(binary).output()?;
+    assert!(overview.status.success());
+    assert!(overview.stderr.is_empty());
+    let stdout = String::from_utf8(overview.stdout)?;
+    assert!(stdout.starts_with(concat!("ctb-rs ", env!("CARGO_PKG_VERSION"), "\n")));
+    assert!(stdout.contains("Available tools:"));
+    assert!(stdout.contains("Examples:"));
+    for tool in ["ctb-tile", "ctb-info", "ctb-export", "ctb-extents"] {
+        assert_eq!(stdout.matches(tool).count(), 2);
+    }
+    assert!(stdout.contains("Run <tool> --help"));
+    for flag in ["-h", "--help"] {
+        let help = Command::new(binary).arg(flag).output()?;
+        assert!(help.status.success());
+        assert!(help.stderr.is_empty());
+        assert_eq!(help.stdout, stdout.as_bytes());
+    }
+    for args in [
+        &["--unknown"][..],
+        &["ctb-tile", "--help"],
+        &["-V", "extra"],
+    ] {
+        let output = Command::new(binary).args(args).output()?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!output.stderr.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn ctb_cli_versions_match_cargo_package_version() -> Result<(), Box<dyn std::error::Error>> {
     let binaries = [
+        ("ctb-rs", env!("CARGO_BIN_EXE_ctb-rs")),
         ("ctb-tile", env!("CARGO_BIN_EXE_ctb-tile")),
         ("ctb-info", env!("CARGO_BIN_EXE_ctb-info")),
         ("ctb-export", env!("CARGO_BIN_EXE_ctb-export")),
@@ -506,6 +537,53 @@ fn ctb_extents_honours_geodetic_zoom_options() -> Result<(), Box<dyn std::error:
 }
 
 #[test]
+fn ctb_tile_excludes_vrt_nodata_from_terrain_averages() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = temporary_directory("vrt-nodata")?;
+    write_float64_geotiff(
+        &directory.join("dem.tif"),
+        2,
+        1,
+        &[120.0, -9999.0],
+        4326,
+        TestGeoTransform::north_up(100.0, 25.0, 0.05, -0.05),
+    )?;
+    let vrt = directory.join("dem.vrt");
+    fs::write(
+        &vrt,
+        r#"<VRTDataset rasterXSize="2" rasterYSize="1">
+  <SRS>EPSG:4326</SRS>
+  <GeoTransform>100, 0.05, 0, 25, 0, -0.05</GeoTransform>
+  <VRTRasterBand dataType="Int16" band="1">
+    <NoDataValue>-9999</NoDataValue>
+    <ComplexSource>
+      <SourceFilename relativeToVRT="1">dem.tif</SourceFilename>
+      <SourceBand>1</SourceBand>
+      <SrcRect xOff="0" yOff="0" xSize="2" ySize="1" />
+      <DstRect xOff="0" yOff="0" xSize="2" ySize="1" />
+      <NODATA>-9999</NODATA>
+    </ComplexSource>
+  </VRTRasterBand>
+</VRTDataset>"#,
+    )?;
+    let result = Command::new(env!("CARGO_BIN_EXE_ctb-tile"))
+        .args(["-s", "5", "-e", "5", "-o"])
+        .arg(&directory)
+        .arg(&vrt)
+        .output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let tile = HeightmapTerrain::read_gzip(directory.join("5/49/20.terrain"))?;
+    // This pixel straddles the valid 120 m sample and the masked sample.
+    // Quantized height: (120 + 1000) * 5 = 5600.
+    assert_eq!(tile.heights[36 * 65 + 51], 5600);
+    fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[test]
 fn ctb_tile_and_extents_accept_vrt_input() -> Result<(), Box<dyn std::error::Error>> {
     let directory = temporary_directory("vrt-input")?;
     let source = directory.join("dem.tif");
@@ -642,6 +720,38 @@ fn ctb_tile_honours_zoom_range_and_supported_resampling() -> Result<(), Box<dyn 
     );
     assert!(mercator_output.join("0/0/0.terrain").exists());
 
+    fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[test]
+fn ctb_tile_requires_a_full_terrain_heightmap() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = temporary_directory("terrain-size")?;
+    let input = directory.join("dem.tif");
+    write_world_geotiff(&input)?;
+    for size in ["64", "65", "256"] {
+        let output = directory.join(size);
+        fs::create_dir(&output)?;
+        let result = Command::new(env!("CARGO_BIN_EXE_ctb-tile"))
+            .args(["-t", size, "-s", "0", "-o"])
+            .arg(&output)
+            .arg(&input)
+            .output()?;
+        let stderr = String::from_utf8(result.stderr)?;
+        if size == "64" {
+            assert!(!result.status.success());
+            assert!(
+                stderr.contains("at least 65") && stderr.contains("64"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("panicked"));
+            assert_eq!(fs::read_dir(&output)?.count(), 0);
+        } else {
+            assert!(result.status.success(), "{stderr}");
+            let tile = HeightmapTerrain::read_gzip(output.join("0/0/0.terrain"))?;
+            assert_eq!(tile.heights.len(), HEIGHTMAP_SAMPLE_COUNT);
+        }
+    }
     fs::remove_dir_all(directory)?;
     Ok(())
 }
