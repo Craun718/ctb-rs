@@ -27,29 +27,40 @@ The `ctb-tile` Terrain output generates this file by default. Pass `--no-layerjs
 
 ## Command-line tools
 
-All four tools use the original names. `--version` reports the current project version (`0.1.0`); the C++ CTB reference program remains fixed at `0.4.1`. Output equivalence between ctb-rs and C++ CTB is guaranteed only within `v0.1.x`; the version number does not claim broader Rust/C++ compatibility.
+Local builds and installs include `ctb-rs`. Run it with no arguments, `-h`, or `--help` to list the four tools and see examples. Use `-V` or `--version` for the Cargo package version. Other arguments return a nonzero exit code. Run each tool directly, for example `ctb-tile --help`.
+
+The four tools retain their original names. Their `--version` flags report the Rust package version. The C++ reference stays at `0.4.1`.
 
 ### `ctb-tile`
 
-Generates `{z}/{x}/{y}.terrain` tiles from a GeoTIFF or VRT DEM whose EPSG code is supported by proj4rs. It derives the maximum zoom from the source resolution and generates overlapping tiles from highest to lowest zoom. GeoTIFF (GTiff) output is also supported. EPSG:4326 and EPSG:3857 use built-in formulas; other supported EPSG inputs are reprojected to the target CTB profile with proj4rs. Arbitrary WKT input is not currently supported.
+Generates `{z}/{x}/{y}.terrain` tiles from a GeoTIFF or VRT DEM. Use `-f GTiff` for GeoTIFF output. The tool derives the default maximum zoom from the source resolution in the target grid's coordinate system. Create the output directory before running the tool.
 
 ```sh
+mkdir -p ./terrain-tiles
 ctb-tile --output-dir ./terrain-tiles dem.tif
 ```
 
-Main options:
+The profile determines the default grid size for both output formats.
+
+| Setting | Geodetic (default) | Mercator |
+| --- | ---: | ---: |
+| Default grid edge in pixels | 65 | 256 |
+| Terrain heightmap | 65×65 | 65×65 |
+| Default GTiff output | 65×65 | 256×256 |
+
+`-t` changes the grid size. Terrain requires at least 65 pixels per edge and always reads the upper-left 65×65 pixels. GTiff uses the grid size for the output and accepts sizes down to 2. The `-r` and `-n` options apply to GTiff. Terrain always uses average resampling and rejects creation options.
 
 ```text
 -o, --output-dir <dir>          Output directory (default: current directory)
 -f, --output-format <format>    Terrain (default) or GTiff
 -p, --profile <profile>         geodetic (default) or mercator
--t, --tile-size <size>          Pixel edge length; Terrain is fixed at 65, raster default is 256
+-t, --tile-size <size>          Grid edge in pixels (default depends on profile)
 -s, --start-zoom <zoom>         Starting (highest) zoom; defaults to the source-derived maximum
 -e, --end-zoom <zoom>           Ending (lowest) zoom; default: 0
--r, --resampling-method <name>  Resampling algorithm; default: average
--n, --creation-option <opt>     GDAL creation option in NAME=VALUE form; may be repeated
--z, --error-threshold <px>      Approximate transformation error threshold; default: 0.125
--m, --warp-memory <bytes>       Warp memory limit; 0 uses the default
+-r, --resampling-method <name>  GTiff resampling algorithm (default average)
+-n, --creation-option <opt>     Repeatable GTiff creation option in NAME=VALUE form
+-z, --error-threshold <px>      Only the default value 0.125 is supported
+-m, --warp-memory <bytes>       Only the default value 0 is supported
 -c, --thread-count <count>      Worker count; non-positive values use the CPU count
 -R, --resume                    Do not overwrite tiles already written
     --no-layerjson              Do not generate layer.json for terrain output
@@ -70,7 +81,7 @@ ctb-info --show-heights ./terrain-tiles/0/0/0.terrain
 Exports a `.terrain` tile to GeoTIFF. Terrain files do not contain their own location, so zoom and TMS coordinates must be provided.
 
 ```sh
-ctb-export -i ./0/0/0.terrain -z 0 -x 0 -y 0 -o tile.tif
+ctb-export -i ./terrain-tiles/0/0/0.terrain -z 0 -x 0 -y 0 -o tile.tif
 ```
 
 ### `ctb-extents`
@@ -78,22 +89,27 @@ ctb-export -i ./0/0/0.terrain -z 0 -x 0 -y 0 -o tile.tif
 Writes the tile extents covered by a source DEM, grouped by zoom, to GeoJSON files.
 
 ```sh
+mkdir -p ./extents
 ctb-extents --output-dir ./extents dem.tif
 ```
 
 ## Raster formats
 
-Input supports GeoTIFF (including BigTIFF) and standard VRT XML. Output supports CTB Terrain and GeoTIFF. Other raster inputs, including `.nc`, `.h5`, and `.jp2`, return an unsupported-format error before any tiles are written.
+Use a single-band, north-up GeoTIFF (including BigTIFF) or a supported VRT. Rotated or sheared transforms and formats such as `.nc`, `.h5`, and `.jp2` are unsupported.
+
+- Use an identifiable EPSG code such as `<SRS>EPSG:4326</SRS>` in VRT files. EPSG:4326 and EPSG:3857 use built-in formulas. Other supported EPSG codes use `proj4rs`. The VRT reader has no general WKT parser.
+- VRT supports a subset of `SimpleSource` and `ComplexSource` with explicit `SrcRect` and `DstRect`. Warped VRTs and pixel functions are unsupported. Use a GeoTIFF for Float32 sampling. `ctb-tile` cannot sample a VRT band declared as Float32.
+- VRT composition fills gaps with the band's `NoDataValue` or zero if absent. A masked `ComplexSource` sample leaves the previous value in place.
 
 ## Build
 
-This project uses Rust 2024 edition and requires a recent Rust toolchain (1.85 or later is recommended).
+This project uses Rust 2024 edition and requires a recent Rust toolchain (1.88 or later).
 
 ```sh
 cargo build --release
 ```
 
-The four binaries—`ctb-tile`, `ctb-info`, `ctb-export`, and `ctb-extents`—are placed in `target/release/`. To install them to the user's binary directory:
+Local builds place five executables in `target/release/`. The installation command below installs all five. CI artifacts contain only the four standalone tools `ctb-tile`, `ctb-info`, `ctb-export`, and `ctb-extents`.
 
 ```sh
 cargo install --path .
@@ -101,7 +117,7 @@ cargo install --path .
 
 ## Tests
 
-Integration tests cover core paths for all four CLIs and generate temporary GeoTIFF/VRT inputs:
+Integration tests cover the overview and all four tools using temporary GeoTIFF and VRT inputs.
 
 ```sh
 cargo test

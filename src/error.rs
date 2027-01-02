@@ -31,7 +31,11 @@ impl Display for CtbError {
                 write!(formatter, "bounds must have finite, increasing coordinates")
             }
             Self::InvalidTileSize(size) => {
-                write!(formatter, "tile size must be at least two, got {size}")
+                write!(
+                    formatter,
+                    "tile size must be at least {} for Terrain or at least 2 for GTiff, got {size}",
+                    crate::terrain::HEIGHTMAP_TILE_SIZE
+                )
             }
             Self::InvalidZoom(zoom) => write!(
                 formatter,
@@ -79,6 +83,14 @@ impl Display for CtbError {
             }
             Self::TerrainCompression(message) => write!(formatter, "terrain gzip error: {message}"),
             Self::TilesetIo(message) => write!(formatter, "tileset I/O error: {message}"),
+            Self::InvalidTerrainPayloadLength { expected, actual }
+                if *expected == crate::terrain::HEIGHTMAP_SAMPLE_COUNT =>
+            {
+                write!(
+                    formatter,
+                    "terrain requires {expected} heights, got {actual}"
+                )
+            }
             Self::InvalidTerrainPayloadLength { expected, actual } => {
                 write!(
                     formatter,
