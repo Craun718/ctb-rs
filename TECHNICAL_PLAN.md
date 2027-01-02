@@ -486,9 +486,11 @@ order of pooled heightmap tiles in `src/tileset.rs`:
 3. **Top-to-bottom row-major order:** Order the internal execution tile queue
    by `(Reverse(zoom), Reverse(y), x)`. Because TMS `y` increases south-to-north
    while north-up GeoTIFF row indices increase north-to-south, descending `y`
-   walks raster strips strictly top-to-bottom, and ascending `x` keeps all
-   workers within the same narrow horizontal strip band so every tile in a row
-   hits the shared 512 MiB decoded block cache.
+   walks raster strips strictly top-to-bottom, and ascending `x` tends to keep
+   workers within the same narrow horizontal strip band (without inter-row
+   synchronization). On the CLI GeoTIFF path using a shared reader, this is
+   expected to improve hit rates in the shared 512 MiB decoded block cache;
+   VRT inputs and per-worker `open` factories maintain independent caches.
 4. **Small-raster and shared-scan contracts preserved:** Small-raster factory
    open counts (`1 + worker_count`) and P74 shared-scan batching (`(zoom,
    y_min, x_min)`) remain unchanged. No new dependencies and no `unwrap()`.
