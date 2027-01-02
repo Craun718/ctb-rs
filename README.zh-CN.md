@@ -112,7 +112,7 @@ ctb-extents --output-dir ./extents dem.tif
 不支持旋转或倾斜的地理变换，也不支持 `.nc`、`.h5`、`.jp2` 等格式。
 
 - VRT 需提供可识别的 EPSG 代码，例如 `<SRS>EPSG:4326</SRS>`。EPSG:4326 和 EPSG:3857 使用内建公式，其它受支持的 EPSG 代码通过 `proj4rs` 进行坐标转换。VRT 读取器不支持通用 WKT 解析。
-- VRT 支持显式声明 `SrcRect` 和 `DstRect` 的部分 `SimpleSource` 与 `ComplexSource` 功能。暂不支持 Warped VRT 和像元函数。`ctb-tile` 无法对声明为 Float32 的 VRT 波段采样，Float32 数据请使用 GeoTIFF。
+- VRT 支持显式声明 `SrcRect` 和 `DstRect` 的部分 `SimpleSource` 与 `ComplexSource` 功能。暂不支持 Warped VRT 和像元函数。Float32 VRT 采样会在采样边界将解码后的 `f64` 样本转换为 `Float32`。
 - VRT 合成时，未覆盖区域使用波段的 `NoDataValue` 填充，未声明时填零。`ComplexSource` 中被屏蔽的样本会保留原有像元值。
 
 ## 构建

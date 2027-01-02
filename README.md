@@ -98,7 +98,7 @@ ctb-extents --output-dir ./extents dem.tif
 Use a single-band, north-up GeoTIFF (including BigTIFF) or a supported VRT. Rotated or sheared transforms and formats such as `.nc`, `.h5`, and `.jp2` are unsupported.
 
 - Use an identifiable EPSG code such as `<SRS>EPSG:4326</SRS>` in VRT files. EPSG:4326 and EPSG:3857 use built-in formulas. Other supported EPSG codes use `proj4rs`. The VRT reader has no general WKT parser.
-- VRT supports a subset of `SimpleSource` and `ComplexSource` with explicit `SrcRect` and `DstRect`. Warped VRTs and pixel functions are unsupported. Use a GeoTIFF for Float32 sampling. `ctb-tile` cannot sample a VRT band declared as Float32.
+- VRT supports a subset of `SimpleSource` and `ComplexSource` with explicit `SrcRect` and `DstRect`. Warped VRTs and pixel functions are unsupported. Float32 VRT sampling converts decoded `f64` samples to `Float32` at the sampling boundary.
 - VRT composition fills gaps with the band's `NoDataValue` or zero if absent. A masked `ComplexSource` sample leaves the previous value in place.
 
 ## Build

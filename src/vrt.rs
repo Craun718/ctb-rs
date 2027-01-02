@@ -235,11 +235,59 @@ impl OpenedSource {
         output: &mut [f64],
     ) -> Result<(), CtbError> {
         let definition = &self.definition;
+        let source_end_x = i64::from(definition.source_rect.x + definition.source_rect.width);
+        let source_end_y = i64::from(definition.source_rect.y + definition.source_rect.height);
+        let scale_x =
+            f64::from(definition.source_rect.width) / f64::from(definition.destination_rect.width);
+        let scale_y = f64::from(definition.source_rect.height)
+            / f64::from(definition.destination_rect.height);
+        let map_source_coord = |dst: u32, dst_origin: u32, src_origin: u32, scale: f64| -> i64 {
+            f64::from(dst - dst_origin)
+                .mul_add(scale, f64::from(src_origin))
+                .floor() as i64
+        };
+        let min_x = map_source_coord(
+            destination.x,
+            definition.destination_rect.x,
+            definition.source_rect.x,
+            scale_x,
+        )
+        .max(i64::from(definition.source_rect.x));
+        let max_x = map_source_coord(
+            destination.x + destination.width - 1,
+            definition.destination_rect.x,
+            definition.source_rect.x,
+            scale_x,
+        )
+        .min(source_end_x - 1);
+        let min_y = map_source_coord(
+            destination.y,
+            definition.destination_rect.y,
+            definition.source_rect.y,
+            scale_y,
+        )
+        .max(i64::from(definition.source_rect.y));
+        let max_y = map_source_coord(
+            destination.y + destination.height - 1,
+            definition.destination_rect.y,
+            definition.source_rect.y,
+            scale_y,
+        )
+        .min(source_end_y - 1);
+        if min_x > max_x || min_y > max_y {
+            return Ok(());
+        }
+        let sub_x = u32::try_from(min_x).map_err(|_| CtbError::InvalidRasterWindow)?;
+        let sub_y = u32::try_from(min_y).map_err(|_| CtbError::InvalidRasterWindow)?;
+        let sub_width =
+            u32::try_from(max_x - min_x + 1).map_err(|_| CtbError::InvalidRasterWindow)?;
+        let sub_height =
+            u32::try_from(max_y - min_y + 1).map_err(|_| CtbError::InvalidRasterWindow)?;
         let source_request = WindowRequest {
-            x: definition.source_rect.x,
-            y: definition.source_rect.y,
-            width: definition.source_rect.width,
-            height: definition.source_rect.height,
+            x: sub_x,
+            y: sub_y,
+            width: sub_width,
+            height: sub_height,
             overview: 0,
         };
         let samples = match &self.raster {
@@ -253,37 +301,25 @@ impl OpenedSource {
             for column in 0..destination.width {
                 let destination_x = destination.x + column;
                 let destination_y = destination.y + row;
-                let relative_x = f64::from(destination_x - definition.destination_rect.x)
-                    .mul_add(
-                        f64::from(definition.source_rect.width)
-                            / f64::from(definition.destination_rect.width),
-                        f64::from(definition.source_rect.x),
-                    )
-                    .floor();
-                let relative_y = f64::from(destination_y - definition.destination_rect.y)
-                    .mul_add(
-                        f64::from(definition.source_rect.height)
-                            / f64::from(definition.destination_rect.height),
-                        f64::from(definition.source_rect.y),
-                    )
-                    .floor();
-                let source_x = relative_x as i64;
-                let source_y = relative_y as i64;
-                if source_x < i64::from(definition.source_rect.x)
-                    || source_y < i64::from(definition.source_rect.y)
-                    || source_x
-                        >= i64::from(definition.source_rect.x + definition.source_rect.width)
-                    || source_y
-                        >= i64::from(definition.source_rect.y + definition.source_rect.height)
-                {
+                let source_x = map_source_coord(
+                    destination_x,
+                    definition.destination_rect.x,
+                    definition.source_rect.x,
+                    scale_x,
+                );
+                let source_y = map_source_coord(
+                    destination_y,
+                    definition.destination_rect.y,
+                    definition.source_rect.y,
+                    scale_y,
+                );
+                if source_x < min_x || source_y < min_y || source_x > max_x || source_y > max_y {
                     continue;
                 }
                 let source_index = usize::try_from(
-                    (source_y - i64::from(definition.source_rect.y))
-                        .checked_mul(i64::from(definition.source_rect.width))
-                        .and_then(|value| {
-                            value.checked_add(source_x - i64::from(definition.source_rect.x))
-                        })
+                    (source_y - min_y)
+                        .checked_mul(i64::from(sub_width))
+                        .and_then(|value| value.checked_add(source_x - min_x))
                         .ok_or(CtbError::RasterRead(
                             "VRT source sample offset overflow".to_owned(),
                         ))?,
@@ -974,8 +1010,8 @@ mod tests {
             .nodata("5")
             .write_2d(&source, samples.view())?;
         let xml = vrt_xml(
-            2,
-            2,
+            3,
+            3,
             &format!(
                 "<NoDataValue>5</NoDataValue>{}",
                 complex_source("source.tif", (0, 0, 2, 2), (0, 0, 2, 2))
@@ -983,7 +1019,10 @@ mod tests {
         )
         .replace("Float64", "Float32")
         .replace("<ScaleRatio>2</ScaleRatio>", "<ScaleRatio>1</ScaleRatio>")
-        .replace("<ScaleOffset>1</ScaleOffset>", "<ScaleOffset>0</ScaleOffset>");
+        .replace(
+            "<ScaleOffset>1</ScaleOffset>",
+            "<ScaleOffset>0</ScaleOffset>",
+        );
         fs::write(&vrt, xml)?;
         let raster = GeoTiffRasterSource::open(&vrt)?;
         let level = raster.sampling_level_for_ratio(1.0)?;
@@ -1001,6 +1040,30 @@ mod tests {
         assert_eq!(raster.metadata().no_data, Some(5.0));
         assert!(matches!(&window.samples, RasterSamples::Float32(_)));
         assert_eq!(window.samples.into_f64(), vec![0.0, 4.0, 1.25, 2.5]);
+        let offset = raster.read_sampling_window(
+            &level,
+            WindowRequest {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+                overview: 0,
+            },
+        )?;
+        assert!(matches!(&offset.samples, RasterSamples::Float32(_)));
+        assert_eq!(offset.samples.into_f64(), vec![2.5, 5.0, 5.0, 5.0]);
+        let uncovered = raster.read_sampling_window(
+            &level,
+            WindowRequest {
+                x: 2,
+                y: 2,
+                width: 1,
+                height: 1,
+                overview: 0,
+            },
+        )?;
+        assert!(matches!(&uncovered.samples, RasterSamples::Float32(_)));
+        assert_eq!(uncovered.samples.into_f64(), vec![5.0]);
         fs::remove_dir_all(directory)?;
         Ok(())
     }
