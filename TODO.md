@@ -1,5 +1,12 @@
 # TODO
 
+## P78：广西单行条带 LZW 重投影 DEM 性能分析
+
+1. [x] 在独立分支 `bench/guangxi-strip-profile` 提交 P77 复测基线记录，并补充第 14 节性能分析方案。
+2. [x] 按 zoom 级别拆分测算 `demo/guangxi_8_cities.tif`（z12→z0）的耗时、CPU 与内存分布，定位高/低 zoom 各自占比。
+3. [x] 开展线程数（`-c` 与 `RAYON_NUM_THREADS`）对照实验与 I/O 读放大统计（`rchar`/`syscr`），定位解码、缓存、重投影与线程争用瓶颈。
+4. [x] 结合源码读取与缓存逻辑分析根因，整理量化结论与候选优化方向并写入技术方案（不修改生产代码）。
+
 ## P77：复测 C++ 与 Rust 性能对齐（Roadmap 第 3 项）
 
 1. [x] 汇总近期 GitHub Actions `ctb-benchmark` CI 实测结果（含 P74 前后对比）。

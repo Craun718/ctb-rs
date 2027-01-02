@@ -334,3 +334,137 @@ Notes:
   configured `-c` worker count.
 - Local payload differences were measured against system GDAL 3.13.4 rather
   than the fixed GDAL 3.11.4 oracle recorded in `Cpp_diff.md`.
+
+## 14. Performance profiling for single-row LZW strip reprojected DEM
+
+### 14.1 Problem statement
+
+In Section 13.3, `ctb-rs` outperformed C++ CTB 0.4.1 on tiled WGS84 DEMs
+(1.25×–2.44× faster), but on `demo/guangxi_8_cities.tif` (41,603 × 26,858,
+Int16, LZW, `41603 × 1` single-row strips, `NoData=0`, EPSG:32648 UTM 48N
+reprojected to EPSG:4326) at 32 workers (`-s 12 -e 0`, 11,589 tiles):
+
+- C++ CTB: 52.70 s wall, 1,302.09 s user, 66.51 s sys, 15.26 GiB maxRSS
+- Rust `ctb-rs`: 63.08 s wall, 1,535.19 s user, 61.17 s sys, 1.09 GiB maxRSS
+
+Additionally, at `-c 4`, Rust consumed 1,515.44 s user CPU in 74.10 s wall
+time (~20.5 active cores), indicating `rayon` thread oversubscription beyond
+`-c` during strip decoding.
+
+### 14.2 Profiling scope and method
+
+Without modifying production code or Cargo configuration:
+1. Measure per-zoom wall time, CPU time, and maxRSS on `demo/guangxi_8_cities.tif`
+   from zoom 12 down to zoom 0 (identifying where wall time is spent: high-zoom
+   pooled path vs low-zoom shared single-pass scan, and tile routing split).
+2. Measure scaling across `-c` worker counts and `RAYON_NUM_THREADS` to isolate
+   thread oversubscription, contention, and decode parallelism.
+3. Inspect CPU hotspots (via `perf` / `samply` or symbol-level sampling) and
+   source-code read/cache/reprojection paths (`src/tileset.rs`,
+   `src/terrain_sampling.rs`, `src/raster_geotiff.rs`, `src/cache.rs`,
+   `src/geotiff.rs`) to quantify time spent in LZW strip decoding, cache misses/
+   redundant strip re-decoding, `proj4rs` coordinate transforms, and pixel
+   accumulation.
+4. Record quantitative findings and ranked candidate optimization directions
+   without altering production code until approved.
+
+### 14.3 Profiling results
+
+Input: `demo/guangxi_8_cities.tif` (`41,603 × 26,858`, Int16, LZW, `41,603 × 1`
+single-row strips, 83,206 B uncompressed/strip, 2.235 GB uncompressed,
+0.742 GiB / 760 MB on disk, EPSG:32648). Binary: `ctb-rs` `ecced80` Release.
+
+#### Per-zoom breakdown (`-c 32`, default Rayon)
+
+| Zoom range | Path | Tiles | Wall | User CPU | Sys CPU | Eff. cores | Max RSS | `rchar` | Read amp. (`rchar / 0.742 GiB`) | `syscr` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `z12..z12` | Pooled | 8,614 | 33.81 s | 835.70 s | 36.69 s | 25.8 | 686,516 KiB | 86.12 GiB | 116.0× | 3,117,205 |
+| `z11..z11` | Pooled | 2,183 | 16.33 s | 427.57 s | 14.09 s | 27.0 | 761,816 KiB | 43.43 GiB | 58.5× | 1,573,448 |
+| `z10..z10` | Pooled | 570 | 8.18 s | 216.49 s | 6.94 s | 27.3 | 995,048 KiB | 21.84 GiB | 29.4× | 789,599 |
+| `z9..z9` | Mixed | 150 | 2.17 s | 21.88 s | 1.76 s | 10.9 | 1,114,568 KiB | 2.02 GiB | 2.7× | 75,706 |
+| `z8..z8` | Shared scan | 40 | 1.86 s | 8.40 s | 0.79 s | 4.9 | 654,200 KiB | 0.76 GiB | 1.0× | 29,257 |
+| `z8..z0` | Shared scan | 72 | 3.77 s | 22.97 s | 0.86 s | 6.3 | 653,564 KiB | 0.76 GiB | 1.0× | 29,280 |
+| `z9..z0` | Mixed + Shared | 222 | 6.19 s | 39.52 s | 2.02 s | 6.7 | 1,195,196 KiB | 2.10 GiB | 2.8× | 83,189 |
+
+Note: `z12 + z11 + z10` (pooled path) account for **~95% of wall time**
+(58.32 s vs 63.08 s total in Section 13.3) and **~97% of total CPU time**
+(1,479.8 s vs 1,535.2 s user CPU), reading **~151.4 GiB** (~204× the file
+size) across **5.48M** read syscalls. By contrast, `z8..z0` via P74 shared
+single-pass scan reads the file **1.0×** (`0.76 GiB`, 29,280 syscalls) in
+3.77 s wall time (8.40 s user CPU for a single full-raster decode at `z8`).
+
+#### Thread & `RAYON_NUM_THREADS` scaling
+
+| Range | `-c` | `RAYON_NUM_THREADS` | Wall | User CPU | Sys CPU | Eff. cores | Max RSS | `rchar` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `z10..z10` | 4 | 1 | 123.54 s | 125.22 s | 3.03 s | 1.0 | 570,136 KiB | 21.94 GiB |
+| `z10..z10` | 16 | 1 | 123.58 s | 125.03 s | 3.51 s | 1.0 | 619,104 KiB | 21.94 GiB |
+| `z10..z10` | 4 | 4 | 34.57 s | 134.36 s | 3.89 s | 4.0 | 630,564 KiB | 21.93 GiB |
+| `z10..z10` | 4 | 32 | 9.08 s | 214.43 s | 8.28 s | 24.5 | 735,544 KiB | 21.94 GiB |
+| `z10..z10` | 32 | 32 | 8.18 s | 216.49 s | 6.94 s | 27.3 | 995,048 KiB | 21.84 GiB |
+| `z9..z0` | 4 | 4 | 15.68 s | 31.72 s | 1.07 s | 2.1 | 798,040 KiB | 2.05 GiB |
+| `z9..z0` | 32 | 32 | 6.19 s | 39.52 s | 2.02 s | 6.7 | 1,195,196 KiB | 2.10 GiB |
+
+### 14.4 Root-cause analysis
+
+1. **Primary bottleneck (~95% wall time, ~97% CPU): column-major tile order
+   thrashes the 512 MiB decoded block cache on single-row strip GeoTIFFs.**
+   - `TilesetPlan::from_raster_with_tile_grid` (`src/tileset.rs`) generates
+     tiles in column-major order (`for x { for y { ... } }`), and
+     `pooled_tiles` executes in that exact order.
+   - `GeoTiffRasterSource` configures a 512 MiB shared decoded block cache
+     (`GEOTIFF_DECODED_BLOCK_CACHE_BYTES` in `src/geotiff.rs`), which holds
+     ~6,452 of the 26,858 single-row strips (24% of the raster height).
+   - Each column sweeps all 26,858 rows (2.235 GB), evicting earlier strips
+     before the next column starts. Consequently, every pooled zoom re-reads
+     and LZW-decodes the entire raster once per tile column:
+     - `z10` (~29 columns): 29.4× read amplification
+     - `z11` (~58 columns): 58.5× read amplification
+     - `z12` (~116 columns): 116.0× read amplification
+   - C++ CTB avoided repeated re-decoding on this dataset at 32 workers only
+     by growing its process RSS to **15.26 GiB** (14× Rust's 1.09 GiB).
+2. **Secondary bottleneck (+71% CPU inflation at 32 threads & `-c`
+   oversubscription): global Rayon decoding inside `tiff-reader`.**
+   - With `RAYON_NUM_THREADS=1`, both `-c 4` and `-c 16` serialize onto 1.0
+     effective core (`123.5 s` wall), proving strip decoding inside
+     `tiff-reader` runs on Rayon's global thread pool rather than the caller
+     worker thread.
+   - Without `RAYON_NUM_THREADS`, `-c 4` still expands to ~24.5–32 cores inside
+     `tiff-reader`, explaining Section 13.3's `-c 4` user-CPU anomaly.
+   - At `RAYON_NUM_THREADS=32`, total `z10` user CPU rises from 125.2 s to
+     216.5 s (+71%) due to nested 32-worker × 32-Rayon contention and cache
+     thrashing.
+3. **Minor overhead (significant only after fixing #1):**
+   - `z9` straddles the `64 MiB / 8` pooled/shared threshold, causing 2.7×
+     reads (`2.02 GiB`).
+   - Pre-planning (`plan_average_tile` loop in `src/tileset.rs`) runs
+     single-threaded across all 11,589 tiles, calling `proj4rs` 84 times per
+     tile for UTM reprojection; `on_complete` gzip writes during shared scan
+     also run on the coordinator thread.
+
+### 14.5 Ranked candidate optimizations (for approval before code changes)
+
+1. **Row-major execution order for `pooled_tiles` (`src/tileset.rs`) — P0,
+   bit-identical output, minimal change.**
+   - Keep `TilesetPlan.levels` public ordering unchanged, and sort internal
+     `pooled_tiles` by `(Reverse(zoom), Reverse(y), x)` (top-to-bottom row
+     order matching raster row indices) or `(Reverse(zoom), y, x)`.
+   - On `guangxi_8_cities.tif`, one tile row spans ~380 strips (31 MiB) at
+     `z12`, ~760 strips (63 MiB) at `z11`, and ~1,520 strips (126 MiB) at
+     `z10` — all fitting comfortably inside the existing 512 MiB cache so all
+     ~29–116 tiles in a row share cached strips, cutting read amplification
+     from ~204× to ~3× (~1× per pooled zoom) with zero extra memory.
+2. **Lower shared-scan routing threshold for wide-strip rasters — P1,
+   bit-identical output.**
+   - Optionally route borderline strip zooms (e.g. `z9`) or full-width strip
+     rasters through P74's shared scan so multiple zooms share a single 1×
+     pass instead of 1× per zoom.
+3. **Align decode concurrency with `-c` / reduce nested Rayon contention — P2.**
+   - Investigate whether `geotiff-reader`/`tiff-reader` exposes per-read or
+     thread-pool controls to avoid 32×32 nested oversubscription and honor
+     `-c` worker limits.
+4. **Parallelize `plan_average_tile` pre-planning and shared-scan gzip
+   writes — P3.**
+   - Once P0 cuts `z10..z12` from ~58 s down toward single-digit seconds,
+     parallelizing `plan_average_tile` and tile finalization removes the
+     remaining serial bottleneck on reprojected DEMs.
