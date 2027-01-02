@@ -262,3 +262,75 @@ Preserve request-relative destination coordinates from #8 and the declared backg
 - All 157 tests pass (`cargo test --locked --all-targets`), `cargo fmt --all -- --check` and Clippy with warnings denied pass.
 - Copernicus DEM output matches `ecced80` across all 11,391 terrain payloads (zooms 0–14) and `layer.json`.
 - Gap reproduction from #9 returns `100, 100, -9999, -9999, 200, 200` for both VRT and GeoTIFF outputs.
+
+## 13. C++ vs Rust performance parity re-verification
+
+### 13.1 Goal and scope
+
+Re-verify roadmap item 3 ("Match the C++ implementation's performance") after
+the recent dependency upgrades (P73) and multi-zoom shared single-pass scan
+optimization (P74), without changing production code or configuration.
+
+Compare `ctb-rs` Release `ctb-tile` against the reference C++ CTB 0.4.1
+(`ahuarte47/cesium-terrain-builder` commit `d9c29b2e3f9fb9d9d639a1bdd81cc3f42685fa1f`)
+built from source in Release mode, using both:
+1. Recent GitHub Actions `ctb-benchmark` CI runs on the 747 MB Himalayan DEM
+   (`-q -c 4 -s 14 -e 1`).
+2. Local head-to-head benchmarks on the same machine across representative
+   real DEMs in the repository:
+   - `tests/Copernicus_DSM_COG_10_N22_00_E108_00_DEM.tif` (WGS84 COG, 49 MB)
+   - `demo/himalaya_dem.tif` (WGS84, 18,000 × 14,400, 1.0 GB)
+   - `demo/guangxi_8_cities.tif` (EPSG:32648 UTM 48N reprojected, 41,603 × 26,858, 760 MB)
+
+### 13.2 Verification criteria
+
+For each local dataset, record wall-clock elapsed time, user/sys CPU time, peak
+RSS, worker count, tile count, and verify that C++ and Rust produce identical
+`.terrain` tile sets and decompressed heightmap payloads (pass `--no-layerjson`
+for Rust during timing only if needed for strict apples-to-apples comparison,
+or measure default behavior and note `layer.json`). Record both CI and local
+results in Section 13.3 to decide whether roadmap item 3 is satisfied.
+
+### 13.3 Verification
+
+#### GitHub Actions CI (`ctb-benchmark.yml`)
+
+Runner: `ubuntu-24.04`, 4 workers, 747 MB Himalayan DEM, `-q -c 4 -s 14 -e 1`,
+158,728 `.terrain` tiles (C++ CTB 0.4.1 `d9c29b2` Release vs Rust Release):
+
+| Run / Commit | C++ elapsed | C++ maxRSS | Rust elapsed | Rust maxRSS | Rust vs C++ |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `41497723029` (`f1c6101`, P49 baseline) | 58.22 s | 3,851,748 KiB | 66.68 s | 6,519,988 KiB | 0.87× (slower) |
+| `45805401914` (`1194950`, pre-P74) | 46.47 s | 3,840,020 KiB | 37.17 s | 914,508 KiB | 1.25× faster |
+| `52211522847` (`3eeb96f`, P74) | 43.67 s | 3,823,048 KiB | 33.47 s | 1,075,056 KiB | 1.30× faster |
+| `52212349864` (`8721c3d`) | 60.16 s | 3,785,588 KiB | 48.20 s | 1,062,180 KiB | 1.25× faster |
+| `52213609283` (`ecced80`, current `main`) | 59.75 s | 3,827,420 KiB | 46.79 s | 1,141,432 KiB | 1.28× faster |
+
+#### Local head-to-head benchmarks
+
+Environment: 32-core Linux, GCC 16.2.1, CMake 4.5.2, system GDAL 3.13.4
+(C++ CTB `d9c29b2` built with upstream `776b603` GDAL 3.13 overview shim),
+Rust `ecced80` Release (`ctb-tile` default options including `layer.json`):
+
+| Dataset | Params / Tiles | Workers | C++ elapsed (user / sys / maxRSS) | Rust elapsed (user / sys / maxRSS) | Rust vs C++ | Paths / Payload diffs (vs GDAL 3.13.4) |
+| --- | --- | ---: | --- | --- | --- | --- |
+| `tests/Copernicus_DSM_COG_10_N22_00_E108_00_DEM.tif` (3600×3600 Float32 DEFLATE COG, WGS84) | `-s 14 -e 0` (11,391) | 4 | 1.90 s (4.79s / 0.70s / 543,532 KiB) | 1.06 s (2.89s / 0.37s / 214,168 KiB) | 1.79× faster | match / 11 |
+| `tests/Copernicus_DSM_COG_10_N22_00_E108_00_DEM.tif` | `-s 14 -e 0` (11,391) | 32 | 1.29 s (6.76s / 1.29s / 662,460 KiB) | 0.53 s (5.14s / 0.99s / 281,720 KiB) | 2.44× faster | match / 11 |
+| `demo/himalaya_dem.tif` (18000×14400 Float32 tiled, WGS84) | `-s 14 -e 1` (222,671) | 4 | 53.84 s (129.79s / 45.17s / 5,686,256 KiB) | 29.59 s (86.58s / 8.98s / 1,038,380 KiB) | 1.82× faster | match / N/A |
+| `demo/himalaya_dem.tif` | `-s 14 -e 1` (222,671) | 32 | 17.81 s (172.61s / 48.37s / 6,857,320 KiB) | 11.32 s (137.06s / 20.27s / 1,752,916 KiB) | 1.57× faster | match / 196 |
+| `demo/guangxi_8_cities.tif` (41603×26858 Int16 LZW 1-row strips, EPSG:32648) | `-s 12 -e 0` (11,589) | 4 | 222.86 s (840.72s / 39.27s / 8,621,388 KiB) | 74.10 s (1515.44s / 66.11s / 896,924 KiB)* | 3.01× faster* | match / N/A |
+| `demo/guangxi_8_cities.tif` | `-s 12 -e 0` (11,589) | 32 | 52.70 s (1302.09s / 66.51s / 16,000,036 KiB) | 63.08 s (1535.19s / 61.17s / 1,144,632 KiB) | 0.84× (slower by ~20%) | match / 2,244 |
+
+Notes:
+- `*` On `demo/guangxi_8_cities.tif` with `-c 4`, Rust's `user` time (1,515.44 s
+  over 74.10 s wall time, ~20.5 active cores) reflects `tiff-reader`'s global
+  `rayon` pool decoding strips across all host cores regardless of `-c`. The
+  32-worker run gives an apples-to-apples full-machine comparison: Rust is
+  ~20% slower on this 1-row LZW strip reprojected raster (63.08 s vs 52.70 s)
+  while using 14× less peak memory (1.09 GiB vs 15.26 GiB).
+- On standard tiled WGS84 DEMs (`Copernicus` COG, `himalaya_dem.tif`, and CI
+  747 MB Himalayan DEM), Rust already exceeds C++ CTB performance by
+  1.25×–2.44× while using 2.35×–5.48× less peak memory and staying within the
+  configured `-c` worker count.
+- Local payload differences were measured against system GDAL 3.13.4 rather
+  than the fixed GDAL 3.11.4 oracle recorded in `Cpp_diff.md`.

@@ -1,5 +1,12 @@
 # TODO
 
+## P77：复测 C++ 与 Rust 性能对齐（Roadmap 第 3 项）
+
+1. [x] 汇总近期 GitHub Actions `ctb-benchmark` CI 实测结果（含 P74 前后对比）。
+2. [x] 在临时目录源码构建 C++ CTB 0.4.1（`d9c29b2`）Release 版与当前 Rust Release 版 `ctb-tile`。
+3. [x] 在本机多份真实 DEM（Copernicus COG、Himalaya DEM、广西 8 市 UTM DEM）上同参数对比耗时、峰值 RSS、瓦片数及解压载荷一致性。
+4. [x] 在技术方案与 TODO 中记录复测数据与结论，评估 Roadmap 第 3 项是否达成。
+
 ## P74：低级别大窗口地形切片共享单遍扫描
 
 1. [x] 扩展 `RasterSource` 默认方法（`preferred_block_size`、`sampling_sample_bytes`）并在 `GeoTiffRasterSource` 与 `CachedRasterSource` 实现。
