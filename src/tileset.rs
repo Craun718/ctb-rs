@@ -230,12 +230,18 @@ fn grid_bounds(grid: &dyn TileGrid) -> Result<crate::grid::Bounds, CtbError> {
         x: last_x,
         y: last_y,
     })?;
-    crate::grid::Bounds::new(
+    let computed = crate::grid::Bounds::new(
         lower.min_x.min(upper.min_x),
         lower.min_y.min(upper.min_y),
         lower.max_x.max(upper.max_x),
         lower.max_y.max(upper.max_y),
-    )
+    )?;
+    if grid.crs() == Crs::Epsg4326 {
+        return computed
+            .intersection(GlobalGeodeticGrid::WORLD_BOUNDS)
+            .ok_or(CtbError::RasterOutsideGrid);
+    }
+    Ok(computed)
 }
 
 /// Match the C++ TerrainTiler::createTile child mask computation: check
@@ -1048,6 +1054,25 @@ mod tests {
             assert!(has_elevation && has_children, "{crs:?}");
         }
         fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn geodetic_grid_bounds_clamp_rounding_for_non_default_tile_size() -> Result<(), CtbError> {
+        let grid = GlobalGeodeticGrid::new(67)?;
+        let metadata = RasterMetadata {
+            width: 16,
+            height: 16,
+            crs: Crs::Epsg4326,
+            transform: AffineTransform::north_up(179.0, 1.0, 0.25, -0.25)?,
+            ..metadata()?
+        };
+        let plan = TilesetPlan::from_raster(&metadata, grid)?;
+        assert!(!plan.levels.is_empty());
+        assert_eq!(
+            plan,
+            TilesetPlan::from_raster_with_tile_grid(&metadata, &grid, None, None)?
+        );
         Ok(())
     }
 
